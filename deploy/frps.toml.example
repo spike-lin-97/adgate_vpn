@@ -1,0 +1,14 @@
+# 放在有公网地址的机器上，用官方 frps 启动：
+#   ./frps -c frps.toml
+bindPort = 7000
+
+auth.method = "token"
+auth.token = "换成一段足够长的随机令牌"
+
+# 允许 AdGate 注册的远程端口。按需收窄。
+allowPorts = [
+  { single = 16080 },
+  { single = 18088 },
+  { single = 18090 },
+  { single = 1194 }
+]

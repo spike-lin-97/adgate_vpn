@@ -1,0 +1,19 @@
+[Unit]
+Description=AdGate Web and proxy gateway
+Requires=adgate-openvpn.service
+After=network-online.target adgate-openvpn.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=adgate
+Group=adgate
+WorkingDirectory=/opt/adgate
+Environment=ADGATE_DATA_DIR=/var/lib/adgate
+ExecStart=/opt/adgate/.venv/bin/python -m adgate
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

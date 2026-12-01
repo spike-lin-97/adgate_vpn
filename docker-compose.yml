@@ -1,0 +1,19 @@
+services:
+  adgate:
+    build: .
+    ports:
+      - "8090:8090"
+      - "1080:1080"
+      - "8088:8088"
+      - "1194:1194"
+    environment:
+      ADGATE_DATA_DIR: /data
+    volumes:
+      - ./data:/data
+      # 容器内运行 OpenVPN 时还需要启用下面两项。
+      # - /dev/net/tun:/dev/net/tun
+      # 安装 frpc 后取消下一行注释，并在后台把程序路径填成 /usr/local/bin/frpc
+      # - ./bin/frpc:/usr/local/bin/frpc:ro
+    # cap_add:
+    #   - NET_ADMIN
+    restart: unless-stopped
