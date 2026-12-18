@@ -2,9 +2,10 @@ import asyncio
 import base64
 import importlib.util
 from pathlib import Path
+from unittest.mock import patch
 
 from adgate.proxy.http_proxy import start_http_server
-from adgate.proxy.socks5 import start_socks_server
+from adgate.proxy.socks5 import resolve_ipv4_for_proxy, start_socks_server
 from adgate.sessions import SessionBook
 
 
@@ -95,6 +96,51 @@ async def _open_socks(port, username, password, host, dest_port):
     await writer.drain()
     assert (await reader.readexactly(10))[1] == 0
     return reader, writer
+
+
+def test_socks5h_resolver_receives_domain_and_connects_to_resolved_ip():
+    asyncio.run(_socks5h_resolver_flow())
+
+
+def test_socks5h_auto_dns_uses_selected_egress_servers():
+    async def fake_resolve(host, upstreams):
+        assert host == "service.example"
+        assert upstreams == ["10.80.110.1"]
+        return ["192.0.2.10"]
+
+    with patch("adgate.proxy.socks5.egress_dns_upstreams", return_value=["10.80.110.1"]), \
+         patch("adgate.proxy.socks5.resolve_ipv4", side_effect=fake_resolve):
+        result = asyncio.run(resolve_ipv4_for_proxy("service.example", []))
+    assert result == ["192.0.2.10"]
+
+
+async def _socks5h_resolver_flow():
+    seen = []
+
+    async def resolver(host):
+        seen.append(host)
+        return ["127.0.0.1"]
+
+    sessions = SessionBook(MemoryStore())
+    echo = await asyncio.start_server(echo_exact, "127.0.0.1", 0)
+    proxy = await start_socks_server("127.0.0.1", 0, allow_alice, sessions, resolver=resolver)
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", bound_port(proxy))
+        writer.write(b"\x05\x01\x02\x01\x05alice\x09Correct-1")
+        await writer.drain()
+        assert await reader.readexactly(4) == b"\x05\x02\x01\x00"
+        domain = b"service.example"
+        writer.write(b"\x05\x01\x00\x03" + bytes([len(domain)]) + domain + bound_port(echo).to_bytes(2, "big"))
+        await writer.drain()
+        assert (await reader.readexactly(10))[1] == 0
+        writer.write(b"hello")
+        await writer.drain()
+        assert await reader.readexactly(10) == b"pong:hello"
+        writer.close()
+    finally:
+        await close_server(proxy)
+        await close_server(echo)
+    assert seen == ["service.example"]
 
 
 def test_http_proxy_hides_credentials_and_connects():
@@ -256,8 +302,8 @@ async def _client_flow():
 
 def test_client_link_drops_password():
     client = load_client()
-    info = client.parse_link("adgate://alice:SuperSecret@10.1.2.3:1080?proto=socks5")
-    assert info["server"] == "10.1.2.3"
+    info = client.parse_link("adgate://alice:SuperSecret@192.0.2.35:1080?proto=socks5")
+    assert info["server"] == "192.0.2.35"
     assert info["port"] == 1080
     assert info["username"] == "alice"
     assert info["upstream"] == "socks5"

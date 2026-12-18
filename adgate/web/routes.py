@@ -9,7 +9,12 @@ from pydantic import BaseModel
 
 from adgate import __version__
 from adgate.endpoints import ad_ready, build_endpoints
+from adgate.domestic import read_status, update as update_domestic_routes
 from adgate.store import mask_settings
+from adgate.vpn import aggregate_routes
+from adgate.source_routes import conditional
+from adgate.route_analysis import analyze
+from adgate.vpn_runtime import match_route, runtime_status
 from adgate.validate import (
     SettingsError,
     assert_unique_listeners,
@@ -70,6 +75,10 @@ def _save(request: Request, name: str, patch: dict) -> dict:
     current = store.all_settings()
     try:
         current[name] = CLEANERS[name](patch, current[name])
+        if name == "vpn" and runtime_status(request.app.state.vpn.path):
+            cfg = current[name]
+            if (int(cfg["port"]), cfg["protocol"], cfg["network"]) != (1194, "udp", "10.77.0.0/24"):
+                raise SettingsError("端口、协议和地址池需要同步更改 Docker 映射及转发规则")
         assert_unique_listeners(current)
     except SettingsError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -131,6 +140,7 @@ def overview(request: Request) -> dict:
         "proxy": request.app.state.supervisor.status(),
         "frp": frp.status(),
         "vpn": request.app.state.vpn.status(),
+        "dns": request.app.state.dns_proxy.status(),
         "endpoints": build_endpoints(settings, _request_host(request), frp.running()),
         "active": request.app.state.sessions.active(),
     }
@@ -140,6 +150,71 @@ def overview(request: Request) -> dict:
 def get_settings(request: Request) -> dict:
     require_admin(request)
     return mask_settings(request.app.state.store.all_settings())
+
+
+@router.get("/api/vpn/domestic-routes")
+def domestic_routes_status(request: Request) -> dict:
+    require_admin(request)
+    status = read_status(request.app.state.data_dir)
+    vpn = request.app.state.store.section("vpn")
+    status["configured_count"] = len(vpn.get("domestic_routes", "").splitlines())
+    status["effective_count"] = len(aggregate_routes(
+        vpn.get("domestic_routes", ""), int(vpn.get("domestic_route_prefix", 16))
+    ))
+    return status
+
+
+async def wait_vpn(manager):
+    if manager.last_error:
+        raise HTTPException(500, "配置生成失败：" + manager.last_error)
+    for _ in range(60):
+        status = await asyncio.to_thread(runtime_status, manager.path)
+        if not status or status["applied"]:
+            return
+        await asyncio.sleep(.25)
+    raise HTTPException(503, "配置已保存，未确认 OpenVPN 加载成功，请检查 VPN 日志")
+
+
+@router.post("/api/vpn/routes/preview")
+def preview_vpn_routes(request: Request, body: dict = Body(...)) -> dict:
+    require_admin(request)
+    current = request.app.state.store.section("vpn")
+    try:
+        normalized = clean_vpn(body, current)
+    except SettingsError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return analyze(normalized)
+
+
+@router.get("/api/vpn/match")
+def vpn_match(request: Request, ip: str, source: str = "") -> dict:
+    require_admin(request)
+    manager = request.app.state.vpn
+    if not manager.store.section("vpn")["enabled"]:
+        raise HTTPException(409, "VPN 未启用")
+    try:
+        cfg = manager.store.section("vpn")
+        if cfg.get("source_routes_enabled") and not source.strip():
+            raise HTTPException(400, "已启用来源条件路由，请输入来源 IPv4")
+        extra = "\n".join(conditional(cfg, source.strip()))
+        result = match_route(manager.config_path.read_text() + "\n" + extra, ip.strip())
+        result["conditional"] = bool(extra and match_route(extra, ip.strip())["rule"] != "默认路由")
+        return result
+    except ValueError as exc:
+        raise HTTPException(400, "请输入有效的 IPv4 地址") from exc
+
+
+@router.post("/api/vpn/domestic-routes/update")
+async def update_domestic(request: Request) -> dict:
+    require_admin(request)
+    try:
+        result = await asyncio.to_thread(update_domestic_routes, request.app.state.data_dir)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"更新国内网段失败：{exc}") from exc
+
+
+    await wait_vpn(request.app.state.vpn)
+    return result
 
 
 @router.put("/api/settings/{name}")
@@ -156,6 +231,8 @@ async def put_settings(name: str, request: Request, body: dict = Body(...)) -> d
         await request.app.state.frp.apply()
     elif name == "vpn":
         await asyncio.to_thread(request.app.state.vpn.apply)
+        await request.app.state.dns_proxy.restart()
+        await wait_vpn(request.app.state.vpn)
         if request.app.state.store.section("frp")["enabled"]:
             await request.app.state.frp.apply()
     elif name == "access":
@@ -287,3 +364,55 @@ def download_client(request: Request) -> FileResponse:
     if not CLIENT_FILE.is_file():
         raise HTTPException(status_code=404, detail="服务器上没有客户端文件")
     return FileResponse(CLIENT_FILE, filename="adgate-client.py", media_type="text/x-python")
+
+
+class EgressIn(BaseModel):
+    interface: str
+
+
+def _egress_command(payload: dict) -> dict:
+    import json
+    import socket
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(10)
+            client.connect("/control/egress.sock")
+            client.sendall(json.dumps(payload).encode() + b"\n")
+            result = json.loads(client.makefile("rb").readline(65536))
+    except (OSError, ValueError) as exc:
+        raise HTTPException(503, "出口服务不可用。默认使用系统路由，如需选择网卡，请按 README 启用 egress 服务。") from exc
+    if result.get("error") and (payload or "options" not in result):
+        raise HTTPException(400, result["error"])
+    return result
+
+
+@router.get("/api/egress")
+def egress_status(request: Request) -> dict:
+    require_admin(request)
+    return _egress_command({})
+
+
+@router.put("/api/egress")
+def save_egress(request: Request, body: EgressIn) -> dict:
+    require_admin(request)
+    if len(body.interface) > 15:
+        raise HTTPException(400, "网卡名称过长")
+    return _egress_command({"interface": body.interface})
+
+
+@router.get("/api/traffic")
+def traffic_status(request: Request) -> dict:
+    require_admin(request)
+    snapshot = request.app.state.traffic.snapshot
+    if not snapshot:
+        raise HTTPException(503, "正在初始化流量采样，请稍后刷新")
+    active = snapshot["active"]
+    logs = []
+    for row in request.app.state.store.recent_logs(200):
+        if row["status"] == "active":
+            if row["session_id"] in active:
+                continue
+            row["status_text"] = "状态未知"
+            row["duration_seconds"] = None
+        logs.append(row)
+    return {**snapshot, "active": list(active.values()), "logs": logs}

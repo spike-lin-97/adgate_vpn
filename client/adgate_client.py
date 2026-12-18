@@ -22,13 +22,15 @@ from collections.abc import Callable
 def parse_link(link: str) -> dict:
     parsed = urllib.parse.urlparse(link)
     if parsed.scheme not in {"adgate", "socks5", "socks5h", "http", "https"}:
-        raise SystemExit("无法识别的链接。示例：adgate://10.0.0.8:1080?proto=socks5")
+        raise SystemExit("无法识别的链接。示例：adgate://192.0.2.10:1080?proto=socks5")
     if parsed.password:
         print("链接中的密码已忽略，请在提示符中输入 AD 密码。", file=sys.stderr)
     proto = "http" if parsed.scheme in {"http", "https"} else "socks5"
     query = urllib.parse.parse_qs(parsed.query)
     if query.get("proto"):
         proto = query["proto"][0]
+    if proto == "socks5h":
+        proto = "socks5"
     if proto not in {"socks5", "http"}:
         raise SystemExit("协议只支持 socks5 或 http")
     if not parsed.hostname or not parsed.port:

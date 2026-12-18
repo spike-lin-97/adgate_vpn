@@ -11,6 +11,7 @@ const PAGES = [
   ["ad", "Active Directory"],
   ["vpn", "VPN"],
   ["proxy", "监听"],
+  ["egress", "出口网卡"],
   ["access-control", "访问控制"],
   ["frp", "内网穿透"],
   ["users", "本地账户"],
@@ -53,6 +54,25 @@ async function api(path, options = {}) {
   return data;
 }
 
+document.addEventListener("click", async (event) => {
+  const anchor = event.target.closest("a[data-admin-download]");
+  if (!anchor) return;
+  event.preventDefault();
+  try {
+    const path = anchor.getAttribute("href");
+    if (!["/download/adgate-client.py", "/download/adgate.ovpn"].includes(path)) return;
+    const response = await fetch(path, { headers: { Authorization: `Bearer ${state.token}` }, redirect: "error" });
+    if (!response.ok) throw new Error("下载失败，请检查登录状态和服务配置");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(await response.blob());
+    link.download = path.split("/").pop();
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  } catch (error) {
+    toast(error.message, true);
+  }
+});
+
 function toast(text, bad = false) {
   const node = document.getElementById("toast");
   if (!node) return;
@@ -76,8 +96,9 @@ function field(label, key, value, options = {}) {
   return `<label class="field"><span>${esc(label)}</span><input${section} data-field="${key}" type="${esc(type)}" value="${esc(value ?? "")}"${placeholder}>${hint}</label>`;
 }
 
-function textareaField(label, key, value, hint = "") {
-  return `<label class="field field-wide"><span>${esc(label)}</span><textarea data-field="${esc(key)}" rows="9">${esc(value ?? "")}</textarea>${hint ? `<p class="hint">${esc(hint)}</p>` : ""}</label>`;
+function textareaField(label, key, value, hint = "", options = {}) {
+  const section = options.section ? ` data-section="${esc(options.section)}"` : "";
+  return `<label class="field field-wide"><span>${esc(label)}</span><textarea${section} data-field="${esc(key)}" rows="9">${esc(value ?? "")}</textarea>${hint ? `<p class="hint">${esc(hint)}</p>` : ""}</label>`;
 }
 
 function readFields(root, section) {
@@ -207,17 +228,31 @@ function ensureShell() {
 
 async function renderOverview(content, mine) {
   const draw = async () => {
-    const data = await api("/api/overview");
+    const [data, egress] = await Promise.all([
+      api("/api/overview"),
+      api("/api/egress").catch(() => null),
+    ]);
     if (mine !== generation) return;
     const socks = data.proxy.socks;
+    const socks5h = data.proxy.socks5h;
     const http = data.proxy.http;
     const warning = data.auth_mode === "ldap" && !data.ad_ready
       ? `<p class="banner">AD 还没配完整。用户现在无法通过域账户连接。</p>` : "";
     content.innerHTML = `
       ${warning}
+      <article class="panel health-panel">
+        <div class="panel-head"><h2>服务链路</h2><span class="hint">自动刷新</span></div>
+        ${healthChain([
+          ["接入", data.vpn.running || socks.running || socks5h.running || http.running, data.vpn.running ? "VPN 运行中" : "代理监听中"],
+          ["认证", data.auth_mode === "local" || data.ad_ready, data.auth_mode === "local" ? "本地账户" : "AD / LDAP"],
+          ["转发", socks.running || socks5h.running || http.running, [socks.running && "SOCKS5", socks5h.running && "SOCKS5H", http.running && "HTTP"].filter(Boolean).join(" + ") || "未监听"],
+          ["出口", egress?.active, egress?.active || (egress?.error || "未获取出口状态")],
+        ])}
+      </article>
       <div class="grid">
         <article class="stat"><span>认证</span><b>${data.auth_mode === "ldap" ? "AD / LDAP" : "本地账户"}</b></article>
         <article class="stat"><span>SOCKS5</span><b>${socks.running ? esc(socks.bound) : "未监听"}</b><p class="hint">${esc(socks.error || (socks.running ? "正在接受连接" : socks.configured))}</p></article>
+        <article class="stat"><span>SOCKS5H</span><b>${socks5h.running ? esc(socks5h.bound) : "未启用"}</b><p class="hint">${esc(socks5h.error || (socks5h.running ? "域名由 AdGate 解析" : socks5h.configured))}</p></article>
         <article class="stat"><span>HTTP 代理</span><b>${http.running ? esc(http.bound) : "未监听"}</b><p class="hint">${esc(http.error || (http.running ? "正在接受连接" : http.configured))}</p></article>
         <article class="stat"><span>frpc</span><b>${data.frp.running ? "已连接" : "未运行"}</b><p class="hint">${esc(data.frp.last_error || (data.frp.enabled ? "正在使用配置的 frps" : "穿透未启用"))}</p></article>
       </div>
@@ -235,13 +270,79 @@ async function renderOverview(content, mine) {
   }, 5000);
 }
 
+function healthChain(nodes) {
+  return `<div class="health-chain">${nodes.map(([label, ok, detail]) => {
+    const ready = Boolean(ok);
+    return `<div class="health-node ${ready ? "ready" : "warning"}"><strong>${esc(label)}</strong><span>${ready ? "正常" : "检查"}</span><small>${esc(detail)}</small></div>`;
+  }).join('<span class="health-arrow">→</span>')}</div>`;
+}
+
 function sessionTable(rows) {
   if (!rows.length) return `<p class="muted">现在没有转发中的连接。</p>`;
   const body = rows.map((row) => `<tr>
     <td>${esc(row.username)}</td><td>${esc(row.proto)}</td><td>${esc(row.client)}</td>
-    <td class="mono">${esc(row.target)}</td><td>${row.bytes_up} / ${row.bytes_down}</td>
+    <td class="mono">${esc(row.target)}</td><td>${formatDuration(row.duration_seconds)}</td><td>${formatBytes(row.bytes_up)} / ${formatBytes(row.bytes_down)}</td>
   </tr>`).join("");
-  return `<div class="table-wrap"><table><thead><tr><th>账户</th><th>协议</th><th>来源</th><th>目标</th><th>上下行字节</th></tr></thead><tbody>${body}</tbody></table></div>`;
+  return `<div class="table-wrap"><table><thead><tr><th>账户</th><th>协议</th><th>来源</th><th>目标</th><th>在线时长</th><th>上传 / 下载</th></tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+function formatBytes(value) {
+  let size = Number(value || 0);
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) { size /= 1024; unit += 1; }
+  return `${size >= 10 || unit === 0 ? size.toFixed(0) : size.toFixed(1)} ${units[unit]}`;
+}
+
+function formatDuration(value) {
+  let seconds = Math.max(0, Number(value || 0));
+  if (seconds < 60) return `${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes} 分 ${Math.floor(seconds % 60)} 秒`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours} 小时 ${minutes % 60} 分`;
+}
+
+function vpnRouteStrategy(mode) {
+  const values = {
+    company: {
+      label: "仅公司内网走 VPN",
+      detail: "客户端只接收公司内网路由，其余流量继续使用当前网络。",
+      defaultPath: "本地直连",
+      vpnTargets: "公司内网网段",
+      localTargets: "其他地址",
+    },
+    overseas: {
+      label: "海外走 VPN，国内直连",
+      detail: "客户端默认进入 VPN，再把国内网段和自定义网段交回本地网关。",
+      defaultPath: "VPN",
+      vpnTargets: "海外地址和公司内网",
+      localTargets: "国内网段和自定义直连网段",
+    },
+    full: {
+      label: "全部流量走 VPN",
+      detail: "客户端使用 VPN 作为默认出口，适合统一从服务器访问外部网络。",
+      defaultPath: "VPN",
+      vpnTargets: "所有 IPv4 地址",
+      localTargets: "无",
+    },
+  };
+  return values[mode] || values.company;
+}
+
+function renderVpnRoutePolicy(mode, sourceEnabled) {
+  const strategy = vpnRouteStrategy(mode);
+  return `
+    <div class="route-summary-head"><strong>当前生效策略</strong><span class="pill ok">${esc(strategy.label)}</span></div>
+    <p class="hint">${esc(strategy.detail)}</p>
+    <div class="route-flow" aria-label="VPN 路由流向">
+      <div><strong>用户设备</strong><small>连接 VPN 后</small></div>
+      <span>按目标 IP 判断</span>
+      <div><strong>${esc(strategy.vpnTargets)}</strong><small>进入 VPN</small></div>
+      <span>其余地址</span>
+      <div><strong>${esc(strategy.localTargets)}</strong><small>${esc(strategy.defaultPath)}</small></div>
+    </div>
+    <p class="hint">${sourceEnabled ? "来源条件路由已启用，会优先改写指定目标的客户端路由。" : "来源条件路由已暂停，不会按来源地址改写路由。"}</p>`;
 }
 
 async function renderAccess(content) {
@@ -252,7 +353,7 @@ async function renderAccess(content) {
       <h2>发给用户的地址</h2>
       <p class="hint">直连地址来自“对外地址”，留空时用浏览器访问后台时的主机名。穿透地址来自 frps 的公网主机和远程端口。</p>
       <p><a href="${esc(overview.endpoints.portal)}" target="_blank" rel="noreferrer">打开接入门户</a>
-         · <a href="${esc(overview.endpoints.download)}">下载客户端</a></p>
+         · <a href="/download/adgate-client.py" data-admin-download>下载客户端</a></p>
     </article>
     ${endpointCards(overview.endpoints)}
     <article class="panel">
@@ -275,7 +376,7 @@ async function renderAd(content) {
   content.innerHTML = `
     <article class="panel">
       <h2>域控</h2>
-      <p class="hint">推荐填写服务账户。服务端先搜索用户，再拿用户输入的密码做一次绑定，避免连续试密码把账户锁住。密码只交给域控，不写入数据库。</p>
+      <p class="hint">推荐填写服务账户。服务端先搜索用户，再拿用户输入的密码做一次绑定，避免连续试密码把账户锁住。用户登录密码仅用于认证。服务账户密码会保存在本地数据库，请限制数据卷访问。</p>
       <div class="form" id="ad-form">
         ${field("域控地址", "server", ad.server, { placeholder: "ldaps://dc01.corp.example.com:636" })}
         ${field("AD 域名", "domain", ad.domain, { placeholder: "corp.example.com", hint: "用户只输入 sAMAccountName 时，拼成 用户名@域名" })}
@@ -332,6 +433,10 @@ async function renderProxy(content) {
         ${field("启用 SOCKS5", "socks_enabled", proxy.socks_enabled, { section: "proxy", kind: "check" })}
         ${field("SOCKS 地址", "socks_host", proxy.socks_host, { section: "proxy" })}
         ${field("SOCKS 端口", "socks_port", proxy.socks_port, { section: "proxy", type: "number" })}
+        ${field("启用 SOCKS5H 专用入口", "socks5h_enabled", proxy.socks5h_enabled, { section: "proxy", kind: "check" })}
+        ${field("SOCKS5H 地址", "socks5h_host", proxy.socks5h_host || "0.0.0.0", { section: "proxy", hint: "独立入口，目标服务请使用 socks5h://" })}
+        ${field("SOCKS5H 端口", "socks5h_port", proxy.socks5h_port || 1081, { section: "proxy", type: "number" })}
+        ${textareaField("SOCKS5H DNS 手动覆盖", "socks5h_dns_upstreams", proxy.socks5h_dns_upstreams ?? "", "每行一个 IPv4。留空时需要启用出口服务并同步网卡 DNS，未取得上游时域名解析会失败。", { section: "proxy" })}
         ${field("启用 HTTP", "http_enabled", proxy.http_enabled, { section: "proxy", kind: "check" })}
         ${field("HTTP 地址", "http_host", proxy.http_host, { section: "proxy" })}
         ${field("HTTP 端口", "http_port", proxy.http_port, { section: "proxy", type: "number" })}
@@ -374,6 +479,8 @@ async function renderFrp(content, mine) {
         ${field("TLS", "tls", frp.tls, { kind: "check", })}
         ${field("穿透 SOCKS", "expose_socks", frp.expose_socks, { kind: "check" })}
         ${field("SOCKS 远程端口", "remote_socks_port", frp.remote_socks_port, { type: "number" })}
+        ${field("穿透 SOCKS5H", "expose_socks5h", frp.expose_socks5h, { kind: "check" })}
+        ${field("SOCKS5H 远程端口", "remote_socks5h_port", frp.remote_socks5h_port || 16081, { type: "number" })}
         ${field("穿透 HTTP", "expose_http", frp.expose_http, { kind: "check" })}
         ${field("HTTP 远程端口", "remote_http_port", frp.remote_http_port, { type: "number" })}
         ${field("穿透后台", "expose_admin", frp.expose_admin, { kind: "check" })}
@@ -440,7 +547,7 @@ async function renderAccessControl(content) {
 }
 
 async function renderVpn(content) {
-  const [settings, overview] = await Promise.all([api("/api/settings"), api("/api/overview")]);
+  const [settings, overview, domestic] = await Promise.all([api("/api/settings"), api("/api/overview"), api("/api/vpn/domestic-routes")]);
   const vpn = settings.vpn;
   const status = overview.vpn;
   const clients = status.clients || [];
@@ -450,8 +557,19 @@ async function renderVpn(content) {
   </tr>`).join("");
   const service = status.running
     ? `<span class="pill ok">运行中 · PID ${status.pid}</span>`
-    : `<span class="pill wait">${status.installed ? "服务未运行" : "等待安装系统服务"}</span>`;
+    : `<span class="pill wait">${status.managed || status.installed ? "服务未运行" : "等待安装系统服务"}</span>`;
   content.innerHTML = `
+    <article class="panel">
+      <div class="panel-head"><h2>路由生效检查</h2><button id="refresh-vpn" type="button">刷新状态</button></div>
+      <p id="vpn-applied"></p>
+      <p id="vpn-push" class="hint"></p>
+      <form class="actions" id="route-test">
+        <label class="field"><span>来源 IPv4（启用条件路由时必填）</span><input placeholder="10.80.9.91" id="route-source"></label>
+        <label class="field"><span>目标 IPv4</span><input required placeholder="10.80.8.44" id="route-ip"></label>
+        <button type="submit">测试路由</button>
+      </form>
+      <p id="route-result" aria-live="polite" class="hint">这里只检查服务端将下发的规则。客户端本地已有的更精确路由仍可能影响最终路径。</p>
+    </article>
     <article class="panel">
       <div class="panel-head"><h2>OpenVPN 服务</h2>${service}</div>
       <p class="hint">Windows、Linux、Android 和 iOS 导入同一个 .ovpn 文件，连接时输入 AD 账户和密码。</p>
@@ -463,16 +581,37 @@ async function renderVpn(content) {
         ${field("协议", "protocol", vpn.protocol, { options: [["tcp", "TCP"], ["udp", "UDP"]] })}
         ${field("VPN 地址池", "network", vpn.network)}
         ${field("客户端 DNS", "dns", vpn.dns, { placeholder: "192.0.2.53" })}
-        ${field("全局流量走 VPN", "full_tunnel", vpn.full_tunnel, { kind: "check" })}
-        ${textareaField("分流网段", "routes", vpn.routes, "关闭全局流量后生效，每行一个 IPv4 CIDR，例如 192.168.8.0/24")}
+        ${field("智能 DNS", "smart_dns", vpn.smart_dns !== false, { kind: "check" })}
+        ${textareaField("公司内部域名", "dns_internal_domains", vpn.dns_internal_domains || "", "留空时使用 AD 域名；每行一个，例如 corp.example.com")}
+        ${textareaField("公共 DNS", "dns_public_upstreams", vpn.dns_public_upstreams || "223.5.5.5\n1.1.1.1", "按顺序主备切换，每行一个 IPv4 地址")}
+        ${field("路由策略", "routing_mode", vpn.routing_mode || (vpn.full_tunnel ? "full" : "company"), { options: [["company", "仅公司内网走 VPN"], ["overseas", "海外走 VPN，国内直连"], ["full", "全部流量走 VPN"]] })}
+        <div id="route-policy-summary" class="route-policy field-wide"></div>
+        ${textareaField("公司内网网段", "routes", vpn.routes, "仅“仅公司内网走 VPN”使用。每行一个公司 IPv4 CIDR，例如 10.80.8.0/24")}
+        <div class="field-wide">
+          <div class="panel-head"><h3>来源条件路由</h3><span class="pill ${vpn.source_routes_enabled ? "ok" : "wait"}">${vpn.source_routes_enabled ? "已启用" : "已暂停"}</span></div>
+          ${field("启用来源条件路由", "source_routes_enabled", vpn.source_routes_enabled, {kind:"check"})}
+          <p class="hint">来源在列表内时，指定目标走本地网关。其他来源访问这些目标走 VPN。规则优先于基础分流，暂停后保留列表并恢复基础策略。</p>
+          <p class="hint">按 OpenVPN 实际看到的来源判断，经过 NAT 或中转时可能是出口地址。仅调整客户端路由，访问权限仍由防火墙和访问控制决定。</p>
+          <div class="form">
+            ${textareaField("本地直连的来源 IPv4 / 网段", "source_local", vpn.source_local || "", "每行一个，例如 10.80.9.0/24")}
+            ${textareaField("指定目标内网 IPv4 / 网段", "source_targets", vpn.source_targets || "", "每行一个，例如 10.80.8.0/24 或 10.80.8.44")}
+          </div>
+        </div>
+        ${field("国内路由聚合前缀", "domestic_route_prefix", vpn.domestic_route_prefix || 16, { type: "number", hint: "仅海外分流使用。建议 /16，数值越小路由越少，也会扩大国内直连范围。" })}
+        ${textareaField("自定义本地直连 IP/网段", "local_bypass_routes", vpn.local_bypass_routes || "", "仅“海外走 VPN，国内直连”使用。每行一个 IPv4 CIDR，例如 8.8.8.8/32")}
+        <div class="field field-wide" id="domestic-route-status"><span>国内 IPv4 网段</span><p class="hint">由 APNIC 自动更新。原始 ${Number(domestic.configured_count || vpn.domestic_routes_count || 0)} 条，聚合后 ${Number(domestic.effective_count || status.domestic_effective_count || 0)} 条。</p></div>
       </div>
+      <div id="vpn-route-findings" class="route-findings"></div>
       <div class="actions form-actions">
-        <button class="primary" id="save-vpn" type="button">保存并生成配置</button>
-        <a class="button" href="/download/adgate.ovpn">下载 .ovpn</a>
+        <button class="primary" id="save-vpn" type="button">保存并应用</button>
+        <button id="check-vpn" type="button">检查规则</button>
+        <button id="update-domestic" type="button">立即更新国内网段</button>
+        <a class="button" href="/download/adgate.ovpn" data-admin-download>下载 .ovpn</a>
       </div>
+      <p class="hint">国内网段：原始 ${Number(domestic.configured_count || domestic.count || 0)} 条，聚合后 ${Number(domestic.effective_count || status.domestic_effective_count || 0)} 条；${domestic.updated_at ? `最近更新 ${new Date(domestic.updated_at * 1000).toLocaleString()}` : "尚未自动更新"}。数据来源 APNIC。</p>
       ${status.last_error ? `<p class="banner bad">${esc(status.last_error)}</p>` : ""}
-      ${status.installed ? "" : `<p class="banner">配置已生成。首次启用系统 VPN 服务需要执行：<span class="mono">sudo sh scripts/install_openvpn_service.sh</span></p>`}
-      ${status.installed ? `<p class="hint">修改 VPN 参数后执行 <span class="mono">sudo systemctl restart adgate-openvpn</span> 使系统服务载入新配置。</p>` : ""}
+      ${status.managed ? `<p class="hint">修改服务端路由将自动重启 OpenVPN，在线用户需重连。端口、协议和地址池由 Docker 部署配置决定。</p>` : status.installed ? "" : `<p class="banner">配置已生成。首次启用系统 VPN 服务需要执行：<span class="mono">sudo sh scripts/install_openvpn_service.sh</span></p>`}
+      ${status.installed ? `<p class="hint">修改 VPN 参数后执行 <span class="mono">sudo systemctl restart adgate</span> 使系统服务载入新配置。</p>` : ""}
       <p class="hint">服务配置：${esc(status.config_path || "")}</p>
     </article>
     <article class="panel">
@@ -481,9 +620,82 @@ async function renderVpn(content) {
       <h2 class="section-title">OpenVPN 日志</h2>
       <pre>${esc((status.log_tail || []).join("\n"))}</pre>
     </article>`;
+  function showStatus(s) {
+    content.querySelector("#vpn-applied").textContent = !s.managed ? "请在系统服务中确认配置" :
+      s.disabled ? "VPN 已停用" : s.applied ? "已加载当前配置" : "尚未确认生效，请检查 OpenVPN 日志";
+    content.querySelector("#vpn-push").textContent = s.last_push ?
+      `最近一次成功下发 · 本地直连 ${s.last_push.count} 条 · ${s.last_push.time} UTC` :
+      "当前配置暂无下发记录，等待客户端连接";
+  }
+  const routeForm = content.querySelector("#vpn-form");
+  const routeMode = routeForm.querySelector('[data-field="routing_mode"]');
+  const routePolicy = content.querySelector("#route-policy-summary");
+  const sourceToggle = routeForm.querySelector('[data-field="source_routes_enabled"]');
+  function updateRouteEditor() {
+    const mode = routeMode.value;
+    routePolicy.innerHTML = renderVpnRoutePolicy(mode, sourceToggle.checked);
+    const routesField = routeForm.querySelector('[data-field="routes"]').closest(".field");
+    const bypassField = routeForm.querySelector('[data-field="local_bypass_routes"]').closest(".field");
+    const prefixField = routeForm.querySelector('[data-field="domestic_route_prefix"]').closest(".field");
+    const domesticStatus = content.querySelector("#domestic-route-status");
+    routesField.hidden = mode !== "company";
+    bypassField.hidden = mode !== "overseas";
+    prefixField.hidden = mode !== "overseas";
+    domesticStatus.hidden = mode !== "overseas";
+  }
+  showStatus(status);
+  updateRouteEditor();
+  routeMode.addEventListener("change", updateRouteEditor);
+  sourceToggle.addEventListener("change", updateRouteEditor);
+  content.querySelector("#refresh-vpn").onclick = async () => {
+    try { showStatus(await api("/api/vpn/status")); }
+    catch (error) { toast(error.message, true); }
+  };
+  content.querySelector("#route-test").onsubmit = async (event) => {
+    event.preventDefault();
+    const ip = content.querySelector("#route-ip").value.trim();
+    const output = content.querySelector("#route-result");
+    try {
+      const source = content.querySelector("#route-source").value.trim();
+      const match = await api("/api/vpn/match?" + new URLSearchParams({ip, source}));
+      output.textContent = `${ip} → ${match.vpn ? "走 VPN" : "本地直连"} · 命中 ${match.rule}（${match.conditional ? "来源条件路由" : "基础路由"}，按已保存服务端规则）`;
+    } catch (error) { output.textContent = error.message; }
+  };
+  content.querySelector("#check-vpn").onclick = async (event) => {
+    const button = event.currentTarget;
+    const box = content.querySelector("#vpn-route-findings");
+    button.disabled = true;
+    try {
+      const result = await api("/api/vpn/routes/preview", { method: "POST", body: readFields(content.querySelector("#vpn-form")) });
+      const counts = result.counts;
+      box.innerHTML = `
+        <p>${esc(result.strategy?.label || "当前路由策略")} · 生效公司网段 ${(result.active_counts || {}).routes ?? counts.routes} 条 · 生效本地直连 ${(result.active_counts || {}).bypass ?? counts.bypass} 条 · 来源段 ${counts.source_local} 条 · 目标段 ${counts.source_targets} 条</p>
+        ${result.strategy?.detail ? `<p class="hint">${esc(result.strategy.detail)}</p>` : ""}
+        ${result.findings.length ? `<div class="findings">${result.findings.map((item) => `<p class="finding ${esc(item.level)}">${esc(item.message)}</p>`).join("")}</div>` : `<p class="route-ok">未发现路由冲突。</p>`}`;
+    } catch (error) {
+      box.innerHTML = `<p class="banner bad">${esc(error.message)}</p>`;
+    } finally {
+      button.disabled = false;
+    }
+  };
   content.querySelector("#save-vpn").onclick = async (event) => {
+    if (clients.length && !confirm("如服务配置发生变化，在线 VPN 用户将断开并需要重连。确认应用？")) return;
     const result = await saveSection("vpn", readFields(content.querySelector("#vpn-form")), event.currentTarget);
-    if (result) renderVpn(content);
+    if (result) { await renderVpn(content); toast(result.vpn.applied ? "已保存并应用" : "已保存"); }
+  };
+  content.querySelector("#update-domestic").onclick = async (event) => {
+    if (!confirm("更新会重新载入已保存的配置，未保存的修改会丢失，路由变化时 VPN 用户需重连。继续？")) return;
+    const button = event.currentTarget;
+    button.disabled = true;
+    button.textContent = "正在更新";
+    try {
+      await api("/api/vpn/domestic-routes/update", { method: "POST" });
+      await renderVpn(content);
+    } catch (error) {
+      alert(error.message || String(error));
+      button.disabled = false;
+      button.textContent = "立即更新国内网段";
+    }
   };
 }
 
@@ -530,19 +742,118 @@ function userTable(users) {
   return `<div class="table-wrap"><table><thead><tr><th>用户名</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
-async function renderLogs(content) {
-  const data = await api("/api/logs?limit=200");
-  const rows = data.logs.map((row) => `<tr>
-    <td>${new Date(row.started_at * 1000).toLocaleString()}</td>
-    <td>${esc(row.username)}</td><td>${esc(row.proto)}</td><td>${esc(row.status)}</td>
-    <td>${esc(row.client)}</td><td class="mono">${esc(row.target)}</td>
-    <td>${row.bytes_up} / ${row.bytes_down}</td>
-  </tr>`).join("");
+async function renderLogs(content, mine) {
   content.innerHTML = `
+    <div class="panel-head"><h2>实时流量</h2><span class="hint" id="sample-time">正在采样…</span></div>
+    <div class="grid" id="live-stats"></div>
     <article class="panel">
-      <h2>最近连接</h2>
-      ${rows ? `<div class="table-wrap"><table><thead><tr><th>开始</th><th>账户</th><th>协议</th><th>结果</th><th>来源</th><th>目标</th><th>上下行</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="muted">还没有记录。</p>`}
+      <div class="panel-head"><h2>用户流量 · 近 7 天</h2>
+        <input id="user-search" placeholder="搜索账户" aria-label="搜索账户"></div>
+      <p class="hint">按北京时间统计 VPN、SOCKS5 和 HTTP 代理。点击账户查看每天的上传和下载。</p>
+      <div class="table-wrap"><table><thead><tr><th>账户</th><th>今日上传</th><th>今日下载</th><th>7 天上传</th><th>7 天下载</th><th>7 天合计</th></tr></thead><tbody id="ranking"></tbody></table></div>
+      <div id="user-days"></div><p class="hint" id="history-note"></p>
+    </article>
+    <article class="panel"><div class="panel-head"><h2>服务器负载</h2><span class="hint">包含同机其他服务</span></div><div class="grid" id="host-stats"></div></article>
+    <article class="panel">
+      <div class="panel-head"><h2>会话明细</h2><div class="actions"><button id="export-logs" type="button">导出当前记录</button><input id="log-filter" placeholder="筛选账户、来源或目标" aria-label="筛选会话"></div></div>
+      <p class="hint" id="session-summary"></p>
+      <div class="table-wrap"><table><thead><tr><th>开始时间</th><th>账户</th><th>接入方式</th><th>结果</th><th>来源地址</th><th>目标 / VPN 地址</th><th>使用时长</th><th>上传 / 下载</th></tr></thead><tbody id="log-rows"></tbody></table></div>
     </article>`;
+  const byId = id => content.querySelector("#" + id);
+  const stat = (name, value, hint) => `<article class="stat"><span>${name}</span><b>${value}</b><p class="hint">${hint}</p></article>`;
+  const bytes = formatBytes;
+  const rate = v => v == null ? "采样中" : bytes(v) + "/s";
+  const pct = (v, max) => max ? Math.round(100 * v / max) + "%" : "未启用";
+  let data, selected = "", busy = false;
+  function users() {
+    if (!data) return;
+    const today = data.dates[6], accounts = new Map();
+    function get(name) {
+      if (!accounts.has(name)) accounts.set(name, {name, up:0, down:0, days:{}});
+      return accounts.get(name);
+    }
+    for (const row of data.daily) {
+      const user = get(row.username);
+      user.days[row.day] = row;
+      user.up += row.up;
+      user.down += row.down;
+    }
+    data.active.forEach(r => get(r.username));
+    const query = byId("user-search").value.trim().toLowerCase();
+    const list = [...accounts.values()].filter(u => u.name.toLowerCase().includes(query))
+      .sort((a,b) => b.up + b.down - a.up - a.down);
+    byId("ranking").innerHTML = list.map(u => `<tr>
+      <td><button class="traffic-user" data-name="${esc(u.name)}" aria-expanded="${selected === u.name}">${esc(u.name)}</button></td>
+      <td>${bytes(u.days[today]?.up)}</td><td>${bytes(u.days[today]?.down)}</td>
+      <td>${bytes(u.up)}</td><td>${bytes(u.down)}</td><td><strong>${bytes(u.up+u.down)}</strong></td></tr>`).join("") ||
+      '<tr><td colspan="6">暂无匹配的流量记录</td></tr>';
+    const user = list.find(u => u.name === selected);
+    byId("user-days").innerHTML = user ? `<h3>${esc(user.name)} · 每日流量</h3>
+      <div class="table-wrap"><table><thead><tr><th>日期</th><th>上传</th><th>下载</th><th>合计</th></tr></thead><tbody>
+      ${[...data.dates].reverse().map(d => {
+        const row = user.days[d] || {up:0,down:0};
+        return `<tr><td>${d}</td><td>${bytes(row.up)}</td><td>${bytes(row.down)}</td><td>${bytes(row.up+row.down)}</td></tr>`;
+      }).join("")}</tbody></table></div>` : "";
+  }
+  function logs() {
+    if (!data) return;
+    const query = byId("log-filter").value.trim().toLowerCase();
+    const active = data.active.map(row => ({...row, status_text:"在线", duration_seconds:Math.max(0,data.at-row.started_at),
+      proto_text:({openvpn:"VPN",http:"HTTP 代理",socks5:"SOCKS5"})[row.proto]}));
+    const items = active.concat(data.logs).filter(r => [r.username,r.client,r.target].some(v => String(v).toLowerCase().includes(query)));
+    const failed = items.filter(r => ["auth_failed","rejected","policy_denied","timeout","refused","unreachable"].includes(r.status)).length;
+    byId("session-summary").textContent = `在线会话及最近 200 条记录 · 匹配 ${items.length} 条 · 异常 ${failed} 条`;
+    byId("log-rows").innerHTML = items.map(row => `<tr>
+      <td>${new Date(row.started_at * 1000).toLocaleString()}</td>
+      <td>${esc(row.username)}</td><td>${esc(row.proto_text || row.proto)}</td><td>${esc(row.status_text || row.status)}</td>
+      <td>${esc(row.client)}</td><td class="mono">${esc(row.target)}</td>
+      <td>${row.duration_seconds == null ? "—" : formatDuration(row.duration_seconds)}</td><td>${bytes(row.bytes_up)} / ${bytes(row.bytes_down)}</td>
+    </tr>`).join("") || '<tr><td colspan="8">暂无匹配的会话</td></tr>';
+  }
+  byId("export-logs").onclick = () => {
+    const rows = [...byId("log-rows").querySelectorAll("tr")].filter((row) => !row.hidden);
+    const csv = ["开始时间,账户,接入方式,结果,来源地址,目标,使用时长,上传,下载", ...rows.map((row) =>
+      [...row.cells].map((cell) => `"${cell.textContent.replaceAll('"', '""')}"`).join(","))].join("\n");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob(["\ufeff" + csv], { type: "text/csv;charset=utf-8" }));
+    link.download = `adgate-sessions-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+  };
+  byId("user-search").oninput = users;
+  byId("log-filter").oninput = logs;
+  byId("ranking").onclick = e => {
+    const button = e.target.closest("[data-name]");
+    if (button) { selected = selected === button.dataset.name ? "" : button.dataset.name; users(); }
+  };
+  async function refresh() {
+    if (busy || mine !== generation || document.hidden) return;
+    busy = true;
+    try {
+      data = await api("/api/traffic");
+      if (mine !== generation) return;
+      const h = data.host;
+      const today = data.daily.filter(r => r.day === data.dates[6]);
+      const total = key => today.reduce((s,r) => s+r[key],0);
+      const [up,down] = data.rates;
+      byId("sample-time").textContent = `每 2 秒刷新 · 最近采样 ${new Date(data.at*1000).toLocaleTimeString()}`;
+      byId("live-stats").innerHTML =
+        stat("↑ 总上传速率",rate(up),"用户发往网关") + stat("↓ 总下载速率",rate(down),"网关发往用户") +
+        stat("今日总流量",bytes(total("up")+total("down")),`↑ ${bytes(total("up"))}　↓ ${bytes(total("down"))}`) +
+        stat("当前在线",new Set(data.active.map(r=>r.username)).size + " 人",data.active.length + " 个会话");
+      byId("host-stats").innerHTML =
+        stat("CPU 使用率",h.cpu == null ? "采样中" : h.cpu+"%",h.cores+" 核 · 1 分钟负载 "+h.load.toFixed(2)) +
+        stat("内存使用率",pct(h.ram-h.available,h.ram),bytes(h.available)+" 可用 / "+bytes(h.ram)) +
+        stat("交换空间",pct(h.swap-h.swap_free,h.swap),bytes(h.swap_free)+" 可用 / "+bytes(h.swap)) +
+        stat("数据盘使用率",pct(h.disk-h.free,h.disk),bytes(h.free)+" 可用 / "+bytes(h.disk));
+      byId("history-note").textContent = "连续采样始于 "+new Date(data.started*1000).toLocaleString("zh-CN",{timeZone:"Asia/Shanghai"})+"。此前按留存日志的断开日期补录，可能不完整。";
+      users(); logs();
+    } catch (error) {
+      if (mine === generation) byId("sample-time").textContent = "更新失败，正在重试 · " + error.message;
+    } finally { busy = false; }
+  }
+  state.timer = setInterval(refresh,2000);
+  await refresh();
 }
 
 const RENDERERS = {
@@ -551,6 +862,7 @@ const RENDERERS = {
   ad: renderAd,
   vpn: renderVpn,
   proxy: renderProxy,
+  egress: renderEgress,
   "access-control": renderAccessControl,
   frp: renderFrp,
   users: renderUsers,
@@ -598,3 +910,53 @@ window.addEventListener("hashchange", () => {
 });
 
 boot();
+
+async function renderEgress(content, mine) {
+  const data = await api("/api/egress");
+  if (mine !== generation) return;
+  const choices = [["", "跟随系统默认路由"], ...data.options.map(n =>
+    [n.name, n.name + " · " + n.address + " → " + n.gateway])];
+  if (!choices.some(([name]) => name === data.interface)) {
+    choices.push([data.interface, data.interface + "（不可用）"]);
+  }
+  const current = data.options.find(n => n.name === data.active);
+  content.innerHTML = `
+    <article class="panel">
+      <div class="panel-head"><h2>IPv4 出口网卡</h2>
+        <span class="pill ${data.error ? "wait" : "ok"}">${data.error ? "需要检查" : "路由已生效"}</span>
+      </div>
+      ${data.error ? `<p class="banner bad">${esc(data.error)}</p>` :
+        `<p class="banner">当前出口　<strong>${esc(data.active)}</strong>　${esc(current?.address)}　网关 ${esc(current?.gateway)}</p>`}
+      ${data.probe ? `<div class="grid probe-grid">
+        <article class="stat"><span>网关</span><b>${data.probe.gateway ? "可达" : "不可达"}</b></article>
+        <article class="stat"><span>公网连通</span><b>${data.probe.internet ? "正常" : "失败"}</b><p class="hint">${data.probe.latency_ms != null ? data.probe.latency_ms + " ms" : "无响应"}</p></article>
+        <article class="stat"><span>上游 DNS</span><b>${data.probe.dns ? "正常" : "失败"}</b><p class="hint">${esc((data.dns || []).join("、") || "网卡未提供")}</p></article>
+      </div>` : ""}
+      <p>已保存　${esc(data.interface || "跟随系统默认路由")}</p>
+      <div class="form">${field("选择出口", "interface", data.interface, {options: choices})}</div>
+      <p class="hint">适用于经 VPN 转发的 IPv4 流量、SOCKS5、HTTP 代理及网关自身的外连。保留系统路由的内网为 ${esc(data.lan || "未指定")}（ADGATE_LAN）。客户端直连流量不受影响。</p>
+      <p class="hint">保存后立即应用，开机自动恢复。切换出口可能中断现有连接。探测结果显示通过当前出口的实际连通性，每 25 秒重试一次。</p>
+      <div class="actions form-actions">
+        <button class="primary" id="apply-egress">保存并应用</button>
+        <button id="refresh-egress">刷新状态</button>
+      </div>
+    </article>`;
+  content.querySelector("#refresh-egress").onclick = go;
+  content.querySelector("#apply-egress").onclick = async (event) => {
+    const button = event.currentTarget;
+    const value = content.querySelector("select").value;
+    if (value !== data.interface && !confirm("切换出口可能中断已有连接，确认应用？")) return;
+    button.disabled = true;
+    try {
+      await api("/api/egress", {method: "PUT", body: {interface: value}});
+      if (mine === generation) {
+        await go();
+        toast("出口配置已保存并应用");
+      }
+    } catch (error) {
+      toast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  };
+}

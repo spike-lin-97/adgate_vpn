@@ -1,7 +1,8 @@
+PYTHON ?= python3
 .PHONY: venv test run
 
 venv:
-	python3 -m venv .venv
+	$(PYTHON) -m venv .venv
 	.venv/bin/pip install -r requirements-dev.txt
 
 test:
@@ -9,3 +10,7 @@ test:
 
 run:
 	.venv/bin/python -m adgate
+
+.PHONY: release
+release:
+	sh scripts/package_release.sh

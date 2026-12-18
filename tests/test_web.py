@@ -58,6 +58,10 @@ def test_login_portal_and_secret_update(tmp_path):
         assert access.status_code == 200
         assert access.json()["settings"]["access"]["user_enabled"] is True
 
+        assert client.get("/api/public/info").status_code == 404
+        assert client.get("/download/adgate.ovpn").status_code == 404
+        assert client.get("/download/adgate.ovpn", headers=headers).status_code == 200
+        assert client.put("/api/settings/portal", headers=headers, json={"enabled": True}).status_code == 200
         info = client.get("/api/public/info")
         assert info.status_code == 200
         assert info.json()["endpoints"]["direct"] == []
@@ -80,10 +84,24 @@ def test_login_portal_and_secret_update(tmp_path):
         assert "lab-pass-1" not in created.text
 
 
-def test_generated_admin_password_is_written_once(tmp_path, monkeypatch):
+def test_first_boot_generates_unique_private_credentials(tmp_path, monkeypatch):
     monkeypatch.delenv("ADGATE_ADMIN_PASSWORD", raising=False)
+    monkeypatch.delenv("ADGATE_ADMIN_USER", raising=False)
     app = create_app(tmp_path)
-    password = (tmp_path / "initial_admin_password.txt").read_text(encoding="utf-8")
-    assert app.state.initial_admin_password in password
+    password = app.state.initial_admin_password
+    secret = tmp_path / "initial_admin_password.txt"
+    assert len(password) >= 24 and app.state.store.verify_admin("admin", password)
+    assert secret.stat().st_mode & 0o777 == 0o600
+    assert secret.read_text() == f"username=admin\npassword={password}\n"
+    assert create_app(tmp_path / "other").state.initial_admin_password != password
+    secret.unlink()
     again = create_app(tmp_path)
-    assert again.state.initial_admin_password is None
+    assert again.state.initial_admin_password is None and not secret.exists()
+    assert again.state.store.verify_admin("admin", password)
+
+
+def test_explicit_password_does_not_create_plaintext_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADGATE_ADMIN_PASSWORD", "test-fixture-only")
+    app = create_app(tmp_path)
+    assert app.state.store.verify_admin("admin", "test-fixture-only")
+    assert not (tmp_path / "initial_admin_password.txt").exists()

@@ -2,9 +2,10 @@ from __future__ import annotations
 
 
 def _command(host: str, port: int, proto: str) -> str:
+    upstream = "socks5" if proto == "socks5h" else proto
     return (
         f"python3 adgate-client.py --server {host} --port {port} "
-        f"--upstream {proto} --username 你的AD用户名"
+        f"--upstream {upstream} --username 你的AD用户名"
     )
 
 
@@ -31,10 +32,15 @@ def build_endpoints(settings: dict, request_host: str, frp_running: bool) -> dic
     direct = []
     if proxy.get("socks_enabled"):
         direct.append(_item("socks", "SOCKS5 直连", direct_host, int(proxy["socks_port"]), "socks5", "内网或直连"))
+    if proxy.get("socks5h_enabled"):
+        direct.append(_item(
+            "socks5h", "SOCKS5H 专用入口", direct_host, int(proxy.get("socks5h_port", 1081)),
+            "socks5h", "独立监听，域名由 AdGate 解析",
+        ))
     if proxy.get("http_enabled"):
         direct.append(_item("http", "HTTP 代理直连", direct_host, int(proxy["http_port"]), "http", "内网或直连"))
     public = []
-    if public_host:
+    if frp.get("enabled") and public_host:
         if frp.get("expose_socks") and proxy.get("socks_enabled"):
             public.append(
                 _item(
@@ -44,7 +50,19 @@ def build_endpoints(settings: dict, request_host: str, frp_running: bool) -> dic
                     int(frp["remote_socks_port"]),
                     "socks5",
                     "经 frps 的公网地址",
-                    ready=bool(frp.get("enabled") and frp_running),
+                    ready=frp_running,
+                )
+            )
+        if frp.get("expose_socks5h") and proxy.get("socks5h_enabled"):
+            public.append(
+                _item(
+                    "socks5h-frp",
+                    "SOCKS5H 穿透",
+                    public_host,
+                    int(frp.get("remote_socks5h_port", 16081)),
+                    "socks5h",
+                    "经 frps 的公网地址，域名由 AdGate 解析",
+                    ready=frp_running,
                 )
             )
         if frp.get("expose_http") and proxy.get("http_enabled"):
@@ -56,7 +74,7 @@ def build_endpoints(settings: dict, request_host: str, frp_running: bool) -> dic
                     int(frp["remote_http_port"]),
                     "http",
                     "经 frps 的公网地址",
-                    ready=bool(frp.get("enabled") and frp_running),
+                    ready=frp_running,
                 )
             )
     return {

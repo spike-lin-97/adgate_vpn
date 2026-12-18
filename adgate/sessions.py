@@ -65,6 +65,7 @@ class SessionBook:
             {
                 **row,
                 "started_at": int(row["started_at"]),
+                "duration_seconds": max(0, int(time.time() - row["started_at"])),
                 "bytes_up": int(row["bytes_up"]),
                 "bytes_down": int(row["bytes_down"]),
             }

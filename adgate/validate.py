@@ -99,13 +99,33 @@ def clean_proxy(data: dict, current: dict) -> dict:
     _take(data, out, "http_host", lambda v: require_host(v, "HTTP 监听地址", allow_any=True))
     _take(data, out, "socks_port", lambda v: as_port(v, "SOCKS 端口"))
     _take(data, out, "http_port", lambda v: as_port(v, "HTTP 端口"))
-    if (
-        out["socks_enabled"]
-        and out["http_enabled"]
-        and out["socks_port"] == out["http_port"]
-        and _hosts_overlap(out["socks_host"], out["http_host"])
-    ):
-        raise SettingsError("SOCKS 和 HTTP 不能监听同一个地址和端口")
+    _take(data, out, "socks5h_enabled", lambda v: as_bool(v, "SOCKS5H 开关"))
+    _take(data, out, "socks5h_host", lambda v: require_host(v, "SOCKS5H 监听地址", allow_any=True))
+    _take(data, out, "socks5h_port", lambda v: as_port(v, "SOCKS5H 端口"))
+    if "socks5h_dns_upstreams" in data:
+        text = as_multiline_text(data["socks5h_dns_upstreams"], "SOCKS5H DNS", 1000)
+        upstreams = []
+        for value in text.splitlines():
+            value = value.strip()
+            if not value or value.startswith("#"):
+                continue
+            try:
+                address = ipaddress.ip_address(value)
+            except ValueError:
+                raise SettingsError(f"SOCKS5H DNS 不是有效 IP：{value}") from None
+            if address.version != 4:
+                raise SettingsError("SOCKS5H DNS 目前只支持 IPv4")
+            upstreams.append(str(address))
+        out["socks5h_dns_upstreams"] = "\n".join(dict.fromkeys(upstreams))
+    listeners = [
+        ("SOCKS", out["socks_enabled"], out["socks_host"], out["socks_port"]),
+        ("SOCKS5H", out["socks5h_enabled"], out["socks5h_host"], out["socks5h_port"]),
+        ("HTTP", out["http_enabled"], out["http_host"], out["http_port"]),
+    ]
+    for index, left in enumerate(listeners):
+        for right in listeners[index + 1:]:
+            if left[1] and right[1] and left[3] == right[3] and _hosts_overlap(left[2], right[2]):
+                raise SettingsError(f"{left[0]} 和 {right[0]} 不能监听同一个地址和端口")
     return out
 
 
@@ -159,10 +179,12 @@ def clean_frp(data: dict, current: dict) -> dict:
     _take(data, out, "public_host", lambda v: require_host(v, "公网访问地址", allow_empty=True))
     _take(data, out, "tls", lambda v: as_bool(v, "TLS"))
     _take(data, out, "expose_socks", lambda v: as_bool(v, "穿透 SOCKS"))
+    _take(data, out, "expose_socks5h", lambda v: as_bool(v, "穿透 SOCKS5H"))
     _take(data, out, "expose_http", lambda v: as_bool(v, "穿透 HTTP"))
     _take(data, out, "expose_admin", lambda v: as_bool(v, "穿透后台"))
     _take(data, out, "expose_vpn", lambda v: as_bool(v, "穿透 VPN"))
     _take(data, out, "remote_socks_port", lambda v: as_port(v, "SOCKS 远程端口"))
+    _take(data, out, "remote_socks5h_port", lambda v: as_port(v, "SOCKS5H 远程端口"))
     _take(data, out, "remote_http_port", lambda v: as_port(v, "HTTP 远程端口"))
     _take(data, out, "remote_admin_port", lambda v: as_port(v, "后台远程端口"))
     _take(data, out, "remote_vpn_port", lambda v: as_port(v, "VPN 远程端口"))
@@ -175,6 +197,7 @@ def clean_frp(data: dict, current: dict) -> dict:
             raise SettingsError("启用穿透时需要填写 frps 令牌")
         exposed = [name for name, flag in (
             ("SOCKS", out["expose_socks"]),
+            ("SOCKS5H", out["expose_socks5h"]),
             ("HTTP", out["expose_http"]),
             ("后台", out["expose_admin"]),
             ("VPN", out["expose_vpn"]),
@@ -184,6 +207,8 @@ def clean_frp(data: dict, current: dict) -> dict:
         remotes = []
         if out["expose_socks"]:
             remotes.append(out["remote_socks_port"])
+        if out["expose_socks5h"]:
+            remotes.append(out["remote_socks5h_port"])
         if out["expose_http"]:
             remotes.append(out["remote_http_port"])
         if out["expose_admin"]:
@@ -198,13 +223,40 @@ def clean_frp(data: dict, current: dict) -> dict:
 def clean_vpn(data: dict, current: dict) -> dict:
     out = dict(current)
     _take(data, out, "enabled", lambda v: as_bool(v, "VPN 开关"))
+    _take(data, out, "source_routes_enabled", lambda v: as_bool(v, "来源条件路由"))
     _take(data, out, "binary", lambda v: as_text(v, "OpenVPN 路径", 300, allow_empty=False))
     _take(data, out, "host", lambda v: require_host(v, "VPN 对外地址", allow_empty=True))
     _take(data, out, "port", lambda v: as_port(v, "VPN 端口"))
     _take(data, out, "dns", lambda v: require_host(v, "VPN DNS", allow_empty=True))
     _take(data, out, "full_tunnel", lambda v: as_bool(v, "全局流量"))
-    if "routes" in data:
-        text = as_multiline_text(data["routes"], "VPN 分流网段", 4000)
+    _take(data, out, "smart_dns", lambda v: as_bool(v, "智能 DNS"))
+    _take(data, out, "dns_internal_domains", lambda v: as_multiline_text(v, "公司 DNS 域名", 4000))
+    _take(data, out, "dns_public_upstreams", lambda v: as_multiline_text(v, "公共 DNS", 4000))
+    if "routing_mode" in data:
+        mode = as_text(data["routing_mode"], "VPN 路由策略", 32, allow_empty=False)
+        if mode not in {"full", "company", "overseas"}:
+            raise SettingsError("VPN 路由策略只能是 full、company 或 overseas")
+        out["routing_mode"] = mode
+        out["full_tunnel"] = mode != "company"
+    elif "full_tunnel" in data:
+        out["routing_mode"] = "full" if out["full_tunnel"] else "company"
+    if "domestic_route_prefix" in data:
+        try:
+            prefix = int(data["domestic_route_prefix"])
+        except (TypeError, ValueError):
+            raise SettingsError("国内路由聚合前缀不是有效数字") from None
+        if prefix < 12 or prefix > 24:
+            raise SettingsError("国内路由聚合前缀需要在 /12 到 /24 之间")
+        out["domestic_route_prefix"] = prefix
+    for key, label in (
+        ("source_local", "来源 IP 或网段"),
+        ("source_targets", "目标内网网段"),
+        ("routes", "VPN 公司网段"),
+        ("domestic_routes", "VPN 国内网段"),
+        ("local_bypass_routes", "VPN 自定义本地直连网段"),
+    ):
+      if key in data:
+        text = as_multiline_text(data[key], label, 120000)
         routes = []
         for line in text.splitlines():
             value = line.strip()
@@ -217,7 +269,7 @@ def clean_vpn(data: dict, current: dict) -> dict:
             if parsed.version != 4:
                 raise SettingsError("VPN 分流网段目前只支持 IPv4")
             routes.append(str(parsed))
-        out["routes"] = "\n".join(routes)
+        out[key] = "\n".join(routes)
     if "protocol" in data:
         protocol = as_text(data["protocol"], "VPN 协议", 8, allow_empty=False)
         if protocol not in {"tcp", "udp"}:
@@ -232,6 +284,20 @@ def clean_vpn(data: dict, current: dict) -> dict:
         if parsed.version != 4 or parsed.prefixlen > 29 or parsed.prefixlen < 16:
             raise SettingsError("VPN 地址池需要是 /16 到 /29 的 IPv4 网段")
         out["network"] = str(parsed)
+    for key in ("source_local", "source_targets"):
+        entries = out.get(key, "").splitlines()
+        if out.get("source_routes_enabled") and not entries:
+            raise SettingsError("启用来源条件路由需要填写来源段和目标内网段")
+        if len(entries) > 128:
+            raise SettingsError("来源和目标分别最多支持 128 条")
+        if key == "source_targets":
+            private = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+            for value in entries:
+                target = ipaddress.IPv4Network(value)
+                if not any(target.subnet_of(net) for net in private):
+                    raise SettingsError("目标必须是 IPv4 私有网段")
+                if target.overlaps(ipaddress.IPv4Network(out["network"])):
+                    raise SettingsError("目标不能与 VPN 地址池重叠")
     return out
 
 
@@ -268,6 +334,8 @@ def assert_unique_listeners(settings: dict) -> None:
     binds: list[tuple[str, int, str]] = [(web["host"], int(web["port"]), "后台")]
     if proxy["socks_enabled"]:
         binds.append((proxy["socks_host"], int(proxy["socks_port"]), "SOCKS"))
+    if proxy.get("socks5h_enabled"):
+        binds.append((proxy.get("socks5h_host", "0.0.0.0"), int(proxy.get("socks5h_port", 1081)), "SOCKS5H"))
     if proxy["http_enabled"]:
         binds.append((proxy["http_host"], int(proxy["http_port"]), "HTTP"))
     vpn = settings.get("vpn", {})

@@ -2,11 +2,13 @@
 set -eu
 
 ACTION="${1:-}"
-VPN_NETWORK="${2:-10.44.0.0/24}"
+VPN_NETWORK="${2:-10.77.0.0/24}"
 VPN_DEVICE="${3:-tun0}"
 ACCESS_RULES="${4:-$(dirname "$0")/../data/openvpn/access.rules}"
 OUT_DEVICE="$(ip route show default | awk 'NR == 1 {print $5}')"
 CHAIN="ADGATE_VPN_ACL"
+DNS_PROXY_PORT="1053"
+VPN_DNS="$(printf '%s\n' "$VPN_NETWORK" | awk -F'[./]' '{print $1 "." $2 "." $3 ".1"}')"
 
 clear_acl() {
   while iptables -C FORWARD -i "$VPN_DEVICE" -o "$OUT_DEVICE" -j "$CHAIN" >/dev/null 2>&1; do
@@ -48,17 +50,27 @@ fi
 case "$ACTION" in
   up)
     clear_acl
-    sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    [ "$(cat /proc/sys/net/ipv4/ip_forward)" = 1 ] || sysctl -w net.ipv4.ip_forward=1 >/dev/null
     iptables -t nat -C POSTROUTING -s "$VPN_NETWORK" -o "$OUT_DEVICE" -j MASQUERADE >/dev/null 2>&1 || \
       iptables -t nat -A POSTROUTING -s "$VPN_NETWORK" -o "$OUT_DEVICE" -j MASQUERADE
     iptables -C FORWARD -i "$VPN_DEVICE" -o "$OUT_DEVICE" -j ACCEPT >/dev/null 2>&1 || \
       iptables -A FORWARD -i "$VPN_DEVICE" -o "$OUT_DEVICE" -j ACCEPT
     iptables -C FORWARD -i "$OUT_DEVICE" -o "$VPN_DEVICE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT >/dev/null 2>&1 || \
       iptables -A FORWARD -i "$OUT_DEVICE" -o "$VPN_DEVICE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -t nat -C PREROUTING -i "$VPN_DEVICE" -d "$VPN_DNS" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PROXY_PORT" >/dev/null 2>&1 || \
+      iptables -t nat -A PREROUTING -i "$VPN_DEVICE" -d "$VPN_DNS" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PROXY_PORT"
+    iptables -t nat -C PREROUTING -i "$VPN_DEVICE" -d "$VPN_DNS" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PROXY_PORT" >/dev/null 2>&1 || \
+      iptables -t nat -A PREROUTING -i "$VPN_DEVICE" -d "$VPN_DNS" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PROXY_PORT"
     apply_acl
     ;;
   down)
     clear_acl
+    while iptables -t nat -C PREROUTING -i "$VPN_DEVICE" -d "$VPN_DNS" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PROXY_PORT" >/dev/null 2>&1; do
+      iptables -t nat -D PREROUTING -i "$VPN_DEVICE" -d "$VPN_DNS" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PROXY_PORT"
+    done
+    while iptables -t nat -C PREROUTING -i "$VPN_DEVICE" -d "$VPN_DNS" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PROXY_PORT" >/dev/null 2>&1; do
+      iptables -t nat -D PREROUTING -i "$VPN_DEVICE" -d "$VPN_DNS" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PROXY_PORT"
+    done
     while iptables -t nat -C POSTROUTING -s "$VPN_NETWORK" -o "$OUT_DEVICE" -j MASQUERADE >/dev/null 2>&1; do
       iptables -t nat -D POSTROUTING -s "$VPN_NETWORK" -o "$OUT_DEVICE" -j MASQUERADE
     done

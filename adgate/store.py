@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from adgate import traffic
 import json
 import os
 import secrets
@@ -17,13 +18,17 @@ DEFAULTS: dict[str, dict] = {
         "socks_enabled": True,
         "socks_host": "0.0.0.0",
         "socks_port": 1080,
+        "socks5h_enabled": False,
+        "socks5h_host": "0.0.0.0",
+        "socks5h_port": 1081,
+        "socks5h_dns_upstreams": "",
         "http_enabled": True,
         "http_host": "0.0.0.0",
         "http_port": 8088,
     },
     "web": {
         "host": "0.0.0.0",
-        "port": 8090,
+        "port": 8000,
     },
     "ad": {
         "server": "",
@@ -46,10 +51,12 @@ DEFAULTS: dict[str, dict] = {
         "public_host": "",
         "tls": True,
         "expose_socks": True,
+        "expose_socks5h": False,
         "expose_http": True,
         "expose_admin": False,
         "expose_vpn": False,
         "remote_socks_port": 16080,
+        "remote_socks5h_port": 16081,
         "remote_http_port": 18088,
         "remote_admin_port": 18090,
         "remote_vpn_port": 1194,
@@ -59,11 +66,22 @@ DEFAULTS: dict[str, dict] = {
         "binary": "/usr/sbin/openvpn",
         "host": "",
         "port": 1194,
-        "protocol": "tcp",
-        "network": "10.44.0.0/24",
+        "protocol": "udp" if os.getenv("ADGATE_MANAGED_VPN") else "tcp",
+        "network": "10.77.0.0/24",
         "dns": "",
         "full_tunnel": True,
         "routes": "",
+        "routing_mode": "full",
+        "domestic_routes": "",
+        "domestic_route_prefix": 16,
+        "local_bypass_routes": "",
+        "source_routes_enabled": False,
+        "source_local": "",
+        "source_targets": "",
+        "smart_dns": True,
+        "dns_proxy_port": 1053,
+        "dns_internal_domains": "",
+        "dns_public_upstreams": "223.5.5.5\n1.1.1.1",
     },
     "access": {
         "user_enabled": False,
@@ -74,7 +92,7 @@ DEFAULTS: dict[str, dict] = {
         "targets": "",
     },
     "portal": {
-        "enabled": True,
+        "enabled": False,
         "title": "AdGate 接入",
         "notice": "使用公司 AD 账户和密码连接。不要把密码写进链接、脚本或聊天记录。",
     },
@@ -94,6 +112,7 @@ class Store:
         self._conn = sqlite3.connect(self.path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init()
+        traffic.initialize(self._conn)
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -175,7 +194,7 @@ class Store:
             row = self._conn.execute("SELECT username FROM admins LIMIT 1").fetchone()
             if row is not None:
                 return None
-            plain = password or secrets.token_urlsafe(12)
+            plain = password or secrets.token_urlsafe(24)
             self._conn.execute(
                 "INSERT INTO admins(username, password_hash) VALUES (?, ?)",
                 (username, hash_password(plain)),
@@ -289,10 +308,12 @@ class Store:
             )
             self._conn.execute(
                 """
-                DELETE FROM conn_logs
-                WHERE id NOT IN (SELECT id FROM conn_logs ORDER BY id DESC LIMIT 5000)
+                DELETE FROM conn_logs WHERE status != 'active' AND id <=
+                (SELECT id FROM conn_logs ORDER BY id DESC LIMIT 1 OFFSET 5000)
                 """
             )
+            traffic.account(self._conn, row["id"], row["username"], int(row["bytes_up"]),
+                            int(row["bytes_down"]), now, final=True)
             self._conn.commit()
 
     def start_external_log(self, row: dict) -> None:
@@ -317,7 +338,7 @@ class Store:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT id FROM conn_logs
+                SELECT id,username FROM conn_logs
                 WHERE session_id = ? AND status = 'active'
                 ORDER BY id DESC LIMIT 1
                 """,
@@ -333,6 +354,8 @@ class Store:
                 """,
                 (now, int(bytes_up), int(bytes_down), row["id"]),
             )
+            traffic.account(self._conn, "vpn-log:"+str(row["id"]), row["username"],
+                            int(bytes_up), int(bytes_down), now, final=True)
             self._conn.commit()
             return True
 
@@ -343,7 +366,27 @@ class Store:
                 "SELECT * FROM conn_logs ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        result = []
+        proto_labels = {"openvpn": "VPN", "socks5": "SOCKS5", "http": "HTTP 代理"}
+        status_labels = {
+            "active": "在线",
+            "closed": "正常断开",
+            "rejected": "认证失败",
+            "policy_denied": "策略拒绝",
+            "timeout": "连接超时",
+            "refused": "目标拒绝",
+            "unreachable": "目标不可达",
+        }
+        now = int(time.time())
+        for source in rows:
+            row = dict(source)
+            end = now if row["status"] == "active" else int(row["closed_at"])
+            row["duration_seconds"] = max(0, end - int(row["started_at"]))
+            row["total_bytes"] = int(row["bytes_up"]) + int(row["bytes_down"])
+            row["proto_text"] = proto_labels.get(row["proto"], row["proto"])
+            row["status_text"] = status_labels.get(row["status"], row["status"])
+            result.append(row)
+        return result
 
 
 def mask_settings(settings: dict) -> dict:
@@ -354,4 +397,8 @@ def mask_settings(settings: dict) -> dict:
             present = bool(block.get(key))
             block[f"{key}_set"] = present
             block[key] = ""
+    if "vpn" in masked and "domestic_routes" in masked["vpn"]:
+        routes = str(masked["vpn"].get("domestic_routes") or "")
+        masked["vpn"]["domestic_routes_count"] = len(routes.splitlines()) if routes else 0
+        masked["vpn"]["domestic_routes"] = ""
     return masked

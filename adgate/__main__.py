@@ -18,13 +18,7 @@ def main() -> None:
     web = app.state.store.section("web")
     password = app.state.initial_admin_password
     if password and app.state.admin_password_generated:
-        print()
-        print("首次启动已创建后台管理员。口令只显示这一次，并写入：")
-        print(f"  {data / 'initial_admin_password.txt'}")
-        print(f"  用户名: admin" if not os.environ.get("ADGATE_ADMIN_USER") else f"  用户名: {os.environ.get('ADGATE_ADMIN_USER')}")
-        print(f"  密码:   {password}")
-        print("登录后台后请自行保管，确认记下后可以删除该文件。")
-        print()
+        print(f"首次启动的管理员凭据已写入 {data / 'initial_admin_password.txt'}，请安全保存后删除该文件。", flush=True)
     elif password:
         print("已按 ADGATE_ADMIN_PASSWORD 创建后台管理员。")
     uvicorn.run(

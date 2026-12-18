@@ -9,6 +9,8 @@ SERVICE_USER="${ADGATE_SERVICE_USER:-${SUDO_USER:-$(stat -c '%U' "$ROOT")}}"
 SERVICE_GROUP="${ADGATE_SERVICE_GROUP:-$(id -gn "$SERVICE_USER")}"
 MAIN_UNIT="/etc/systemd/system/adgate.service"
 VPN_UNIT="/etc/systemd/system/adgate-openvpn.service"
+DOMESTIC_UNIT="/etc/systemd/system/adgate-domestic-update.service"
+DOMESTIC_TIMER="/etc/systemd/system/adgate-domestic-update.timer"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "请使用 sudo sh scripts/install_service.sh" >&2
@@ -93,6 +95,32 @@ NoNewPrivileges=true
 WantedBy=multi-user.target
 EOF
 
+cat > "$DOMESTIC_UNIT" <<EOF
+[Unit]
+Description=Update AdGate domestic IPv4 routes
+After=network-online.target adgate.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=$ROOT
+ExecStart=/bin/sh -c 'runuser -u $SERVICE_USER -- $PYTHON -m adgate.domestic --data-dir $DATA_DIR && systemctl restart adgate-openvpn.service'
+EOF
+
+cat > "$DOMESTIC_TIMER" <<EOF
+[Unit]
+Description=Weekly AdGate domestic IPv4 route update
+
+[Timer]
+OnCalendar=Sun 04:10
+Persistent=true
+RandomizedDelaySec=30m
+Unit=adgate-domestic-update.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
 # Remove the temporary per-user service to avoid duplicate listeners.
 if [ -n "${SUDO_USER:-}" ]; then
   USER_ID="$(id -u "$SUDO_USER")"
@@ -103,6 +131,7 @@ fi
 systemctl daemon-reload
 systemctl disable adgate-openvpn.service >/dev/null 2>&1 || true
 systemctl enable --now adgate.service
+systemctl enable --now adgate-domestic-update.timer
 systemctl restart adgate.service
 systemctl --no-pager --full status adgate.service adgate-openvpn.service
 

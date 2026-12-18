@@ -1,0 +1,10 @@
+**
+!Dockerfile
+!requirements.txt
+!adgate/**/*.py
+!adgate/web/static/*.js
+!adgate/web/static/*.css
+!adgate/web/static/*.html
+!client/adgate_client.py
+!scripts/egress.py
+!scripts/openvpn-firewall.sh

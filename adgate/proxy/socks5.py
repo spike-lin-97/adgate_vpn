@@ -3,13 +3,112 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import logging
+import random
 import socket
+import struct
+import json
 
 from adgate.sessions import SessionBook
 
 logger = logging.getLogger("adgate.socks")
 
 Authenticate = callable
+
+
+def _dns_name(name: str) -> bytes:
+    labels = name.rstrip(".").encode("idna").split(b".")
+    if not labels or any(not label or len(label) > 63 for label in labels):
+        raise ValueError("invalid domain")
+    return b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
+
+
+def _skip_dns_name(packet: bytes, offset: int) -> int:
+    while offset < len(packet):
+        size = packet[offset]
+        if size == 0:
+            return offset + 1
+        if size & 0xC0 == 0xC0:
+            if offset + 1 >= len(packet):
+                raise ValueError("invalid compressed name")
+            return offset + 2
+        if size & 0xC0 or offset + 1 + size > len(packet):
+            raise ValueError("invalid dns name")
+        offset += 1 + size
+    raise ValueError("truncated dns name")
+
+
+def _parse_a_response(packet: bytes, ident: int) -> list[str]:
+    if len(packet) < 12:
+        raise ValueError("short dns response")
+    response_id, flags, questions, answers, _authority, _additional = struct.unpack(">HHHHHH", packet[:12])
+    if response_id != ident or not flags & 0x8000 or flags & 0x000F:
+        raise ValueError("dns query failed")
+    offset = 12
+    for _ in range(questions):
+        offset = _skip_dns_name(packet, offset) + 4
+        if offset > len(packet):
+            raise ValueError("truncated dns question")
+    result = []
+    for _ in range(answers):
+        offset = _skip_dns_name(packet, offset)
+        if offset + 10 > len(packet):
+            raise ValueError("truncated dns answer")
+        kind, dns_class, _ttl, size = struct.unpack(">HHIH", packet[offset:offset + 10])
+        offset += 10
+        data = packet[offset:offset + size]
+        if len(data) != size:
+            raise ValueError("truncated dns data")
+        if kind == 1 and dns_class == 1 and size == 4:
+            result.append(socket.inet_ntoa(data))
+        offset += size
+    return list(dict.fromkeys(result))
+
+
+async def resolve_ipv4(host: str, upstreams: list[str]) -> list[str]:
+    """Resolve a domain by sending DNS directly from the AdGate container."""
+    query_name = _dns_name(host)
+    loop = asyncio.get_running_loop()
+    for upstream in upstreams:
+        ident = random.randint(0, 65535)
+        query = struct.pack(">HHHHHH", ident, 0x0100, 1, 0, 0, 0) + query_name + struct.pack(">HH", 1, 1)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setblocking(False)
+        try:
+            await loop.sock_sendto(sock, query, (upstream, 53))
+            packet = await asyncio.wait_for(loop.sock_recv(sock, 4096), timeout=2)
+            addresses = _parse_a_response(packet, ident)
+            if addresses:
+                return addresses
+        except (OSError, ValueError, asyncio.TimeoutError):
+            continue
+        finally:
+            sock.close()
+    raise socket.gaierror(f"无法解析 {host}")
+
+
+def egress_dns_upstreams(path: str = "/control/egress.sock") -> list[str]:
+    """Read the DNS servers assigned to the currently selected egress link."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(4)
+        client.connect(path)
+        client.sendall(b"{}\n")
+        result = json.loads(client.makefile("rb").readline(65536))
+    upstreams = []
+    for value in result.get("dns") or []:
+        try:
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            continue
+        if address.version == 4 and str(address) not in upstreams:
+            upstreams.append(str(address))
+    return upstreams
+
+
+async def resolve_ipv4_for_proxy(host: str, configured: list[str]) -> list[str]:
+    upstreams = configured or await asyncio.to_thread(egress_dns_upstreams)
+    if not upstreams:
+        raise socket.gaierror("出口网卡没有可用的上游 DNS")
+    return await resolve_ipv4(host, upstreams)
 
 
 def peer_of(writer: asyncio.StreamWriter) -> str:
@@ -60,6 +159,7 @@ async def handle_socks(
     authenticate: Authenticate,
     sessions: SessionBook,
     target_allowed=lambda _username, _host, _port: True,
+    resolver=None,
 ) -> None:
     client_ip = peer_of(writer)
     username = ""
@@ -109,7 +209,23 @@ async def handle_socks(
             sessions.record_failure(username, "socks5", client_ip, target, "policy_denied")
             return
         try:
-            remote_reader, remote_writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=15)
+            connect_hosts = [host]
+            if resolver is not None:
+                try:
+                    ipaddress.ip_address(host)
+                except ValueError:
+                    connect_hosts = await resolver(host)
+            last_error = None
+            for connect_host in connect_hosts:
+                try:
+                    remote_reader, remote_writer = await asyncio.wait_for(
+                        asyncio.open_connection(connect_host, port), timeout=15
+                    )
+                    break
+                except OSError as exc:
+                    last_error = exc
+            else:
+                raise last_error or OSError("no resolved address")
         except asyncio.TimeoutError:
             await _reply(writer, 4)
             sessions.record_failure(username, "socks5", client_ip, target, "timeout")
@@ -149,9 +265,9 @@ async def handle_socks(
             pass
 
 
-async def start_socks_server(host: str, port: int, authenticate: Authenticate, sessions: SessionBook, target_allowed=lambda _username, _host, _port: True) -> asyncio.Server:
+async def start_socks_server(host: str, port: int, authenticate: Authenticate, sessions: SessionBook, target_allowed=lambda _username, _host, _port: True, resolver=None) -> asyncio.Server:
     return await asyncio.start_server(
-        lambda reader, writer: handle_socks(reader, writer, authenticate, sessions, target_allowed),
+        lambda reader, writer: handle_socks(reader, writer, authenticate, sessions, target_allowed, resolver),
         host,
         port,
     )

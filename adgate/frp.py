@@ -59,6 +59,11 @@ def render_toml(settings: dict, *, mask_token: bool = False) -> str:
 
     if frp.get("expose_socks") and proxy.get("socks_enabled"):
         add("adgate-socks", proxy["socks_host"], int(proxy["socks_port"]), int(frp["remote_socks_port"]))
+    if frp.get("expose_socks5h") and proxy.get("socks5h_enabled"):
+        add(
+            "adgate-socks5h", proxy.get("socks5h_host", "0.0.0.0"), int(proxy.get("socks5h_port", 1081)),
+            int(frp.get("remote_socks5h_port", 16081)),
+        )
     if frp.get("expose_http") and proxy.get("http_enabled"):
         add("adgate-http", proxy["http_host"], int(proxy["http_port"]), int(frp["remote_http_port"]))
     if frp.get("expose_admin"):

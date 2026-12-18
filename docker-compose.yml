@@ -1,19 +1,75 @@
+name: adgate-community
 services:
   adgate:
     build: .
-    ports:
-      - "8090:8090"
-      - "1080:1080"
-      - "8088:8088"
-      - "1194:1194"
+    image: ${ADGATE_IMAGE:-adgate-community:0.2.0}
+    user: "1000:1000"
     environment:
-      ADGATE_DATA_DIR: /data
+      ADGATE_MANAGED_VPN: "1"
+    networks:
+      default:
+        ipv4_address: ${ADGATE_CONTAINER_IP:-172.30.250.2}
+    ports:
+      - "127.0.0.1:${ADGATE_WEB_PORT:-8000}:8000"
+      - "${ADGATE_BIND:-127.0.0.1}:${ADGATE_SOCKS_PORT:-1080}:1080"
+      - "${ADGATE_BIND:-127.0.0.1}:${ADGATE_SOCKS5H_PORT:-1081}:1081"
+      - "${ADGATE_BIND:-127.0.0.1}:${ADGATE_HTTP_PORT:-8088}:8088"
+      - "${ADGATE_BIND:-127.0.0.1}:${ADGATE_VPN_PORT:-1194}:1194/udp"
     volumes:
-      - ./data:/data
-      # 容器内运行 OpenVPN 时还需要启用下面两项。
-      # - /dev/net/tun:/dev/net/tun
-      # 安装 frpc 后取消下一行注释，并在后台把程序路径填成 /usr/local/bin/frpc
-      # - ./bin/frpc:/usr/local/bin/frpc:ro
-    # cap_add:
-    #   - NET_ADMIN
+      - data:/data
+      - ./bin:/opt/adgate/bin:ro
+      - control:/control:ro
+    sysctls:
+      net.ipv4.ip_forward: "1"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 10s
+      start_period: 15s
+      start_interval: 2s
     restart: unless-stopped
+  vpn:
+    image: ${ADGATE_IMAGE:-adgate-community:0.2.0}
+    pull_policy: never
+    depends_on:
+      adgate:
+        condition: service_healthy
+        restart: true
+    network_mode: service:adgate
+    pid: service:adgate
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    cap_add: [NET_ADMIN]
+    volumes:
+      - data:/data
+      - control:/control
+    command: ["sh", "-ec", "sh scripts/openvpn-firewall.sh up 10.77.0.0/24 tun0 /data/openvpn/access.rules && exec python -m adgate.vpn_runtime"]
+    restart: unless-stopped
+  egress:
+    profiles: ["egress"]
+    image: ${ADGATE_IMAGE:-adgate-community:0.2.0}
+    pull_policy: never
+    network_mode: host
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN, NET_RAW, CHOWN]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs: [/run]
+    environment:
+      ADGATE_CONTAINER_IP: ${ADGATE_CONTAINER_IP:-172.30.250.2}
+      ADGATE_LAN: ${ADGATE_LAN:-}
+      ADGATE_DNS_DIR: /links
+    volumes:
+      - egress-config:/state
+      - control:/control
+      - ./runtime:/links:ro
+    command: ["python", "-Bu", "/app/scripts/egress.py"]
+    restart: unless-stopped
+volumes:
+  data:
+  control:
+  egress-config:
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${ADGATE_SUBNET:-172.30.250.0/24}

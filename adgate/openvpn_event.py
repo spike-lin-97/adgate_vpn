@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 from adgate.store import Store
+from adgate.source_routes import conditional
 
 
 def _session_id() -> str:
@@ -25,10 +26,17 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", required=True)
     parser.add_argument("action", choices=("connect", "disconnect"))
+    parser.add_argument("client_config", nargs="?")
     args = parser.parse_args()
+    store = Store(Path(args.data_dir) / "adgate.db")
+    if args.action == "connect":
+        routes = conditional(store.section("vpn"), os.environ.get("trusted_ip", ""))
+        if routes:
+            if not args.client_config:
+                raise RuntimeError("OpenVPN 未提供客户端配置文件")
+            Path(args.client_config).write_text("\n".join(routes) + "\n", encoding="ascii")
 
     try:
-        store = Store(Path(args.data_dir) / "adgate.db")
         session_id = _session_id()
         if args.action == "connect":
             store.start_external_log({

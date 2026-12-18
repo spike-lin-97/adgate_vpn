@@ -45,6 +45,22 @@ async function load() {
     : "使用你的 AD 账户和密码。不要把密码写进链接。";
   list.innerHTML = `
     <p class="banner">${esc(auth)}</p>
+    <article class="panel quick-guide">
+      <div class="panel-head"><h2>快速连接</h2><span class="pill ok">3 步完成</span></div>
+      <ol>
+        <li>下载 adgate.ovpn 配置。</li>
+        <li>用 OpenVPN 客户端导入配置并连接。</li>
+        <li>输入 AD 用户名和密码。</li>
+      </ol>
+      <details>
+        <summary>按设备查看步骤</summary>
+        <div class="device-help">
+          <strong>Windows</strong><span>安装 OpenVPN Connect，导入配置后点击连接。</span>
+          <strong>Android / iPhone</strong><span>安装 OpenVPN 客户端，从文件导入配置后连接。</span>
+          <strong>Linux</strong><span>使用 NetworkManager 导入配置，或运行 openvpn 命令。</span>
+        </div>
+      </details>
+    </article>
     <div class="endpoint-grid">${items.map(card).join("") || "<p class='muted'>还没有开放的代理端口。</p>"}</div>
     ${vpn.enabled ? `<article class="panel download-panel">
       <div class="panel-head"><h2>全设备 VPN</h2><span class="pill ${vpn.ready ? "ok" : "wait"}">${vpn.ready ? "可以连接" : "等待服务启动"}</span></div>

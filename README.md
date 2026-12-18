@@ -1,330 +1,164 @@
+# AdGate VPN
 
-# AdGate
+**AdGate 是一个支持 Active Directory 认证的自托管网络网关。** 管理员可以在同一套 Web 后台配置 OpenVPN、SOCKS5、SOCKS5H 和 HTTP 代理，查看在线用户、近 7 天的收发流量和服务器负载。没有域控时，可以用本地账户完成联调。
 
-带 Web 后台的网络代理网关。用户用 AD 账户和密码连接服务端公布的地址、端口或 `adgate://` 链接，也可以下载服务端提供的客户端。服务端能作为 frpc，主动连到你自己的公网 frps，把代理端口穿透出去。
+[GitHub](https://github.com/spike-lin-97/adgate_vpn) · [Gitee](https://gitee.com/lin-gouhi/adgate_vpn) · [安全说明](SECURITY.md) · [MIT 许可证](LICENSE)
 
-```mermaid
-flowchart LR
-  app[用户程序] --> local[本机客户端]
-  app --> direct[地址和端口]
-  local -->|AD 账户密码| gate[AdGate]
-  direct -->|AD 账户密码| gate
-  gate --> target[目标主机]
-  gate -->|frpc| frps[公网 frps]
-  frps --> remote[外网用户]
-  admin[浏览器后台] --> gate
-  gate --> ad[Active Directory]
-```
-
-代理协议是 SOCKS5 和 HTTP。用户程序把代理设置到这里，由服务端代为建立 TCP 连接：SOCKS5 支持 CONNECT（域名、IPv4、IPv6），HTTP 支持 CONNECT 隧道和普通 HTTP 转发。不支持 UDP ASSOCIATE 和 BIND。后台可以按用户和目标设置默认关闭的黑名单或白名单。
-
-此外可以启用 OpenVPN。Windows、Linux、Android 和 iOS 导入门户下载的 `adgate.ovpn`，连接时输入 AD 账户和密码，即可让系统流量通过 AdGate 所在网络。生产部署推荐安装统一 systemd 服务：
-
-```bash
-sudo sh scripts/install_service.sh
-```
-
-安装后只需管理 `adgate.service`。启动、停止或重启它会同步管理 Web 后台、SOCKS5、HTTP 代理、frpc 和 OpenVPN：
-
-```bash
-sudo systemctl restart adgate
-sudo systemctl status adgate
-```
-
-内部仍有一个由主服务依赖的 `adgate-openvpn.service`，用于隔离 OpenVPN 的 root 权限和防火墙操作；日常无需单独操作它。
-
-## 运行要求
-
-- Python 3.11 以上，服务端依赖 `fastapi`、`uvicorn`、`ldap3`（见 `requirements.txt`）。
-- 客户端 `adgate-client.py` 只用 Python 标准库，可以直接拷走运行。
-- 数据全部放在一个 SQLite 文件里（默认 `data/adgate.db`），无需外部数据库。
-
-## 启动
-
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-.venv/bin/python -m adgate
-```
-
-也可以用 `make venv` 建环境、`make run` 启动、`make test` 跑测试。
-
-首次启动会创建后台管理员 `admin`，密码打印在终端，并写入权限为 600 的 `data/initial_admin_password.txt`。确认记下后可以删除这个文件。想预先指定凭据，可在首次启动前设置环境变量：
-
-| 变量 | 默认 | 说明 |
+| 接入方式 | 默认容器端口 | 适用场景 |
 | --- | --- | --- |
-| `ADGATE_DATA_DIR` | `./data` | 数据目录，存 SQLite、`frpc.toml`、初始密码文件 |
-| `ADGATE_ADMIN_USER` | `admin` | 首次启动创建的后台用户名 |
-| `ADGATE_ADMIN_PASSWORD` | 随机生成 | 设置了就不再生成随机密码，也不写文件 |
-| `ADGATE_LOG_LEVEL` | `INFO` | 日志级别，同时传给 uvicorn |
-| `ADGATE_PASSWORD` | 无 | 只被客户端读取，避免把密码写进命令行 |
+| OpenVPN | UDP 1194 | 让整台设备按服务端下发的 IPv4 路由访问资源 |
+| SOCKS5 | TCP 1080 | 支持代理的应用按需转发 TCP 连接 |
+| SOCKS5H | TCP 1081 | 应用将域名交给网关，由指定 DNS 或出口网卡的 DNS 解析。需在后台开启 |
+| HTTP | TCP 8088 | 普通 HTTP 转发和 HTTPS CONNECT 隧道 |
+| Web | TCP 8000 | 管理后台、可选接入门户和健康检查 |
 
-默认监听（均可在后台修改）：
+## 用 Docker Compose 启动
 
-| 端口 | 用途 | 默认绑定 |
-| --- | --- | --- |
-| `8090` | Web 后台和门户 | `0.0.0.0`，注意会暴露在所有网卡 |
-| `1080` | SOCKS5 代理 | `0.0.0.0` |
-| `8088` | HTTP 代理 | `0.0.0.0` |
-| `2080` | 客户端本机代理 | `127.0.0.1`（在用户电脑上） |
-| `16080` / `18088` / `18090` | frps 上的远程端口 | SOCKS / HTTP / 后台，在 frps 侧 |
-
-本机访问后台：<http://127.0.0.1:8090/>，给用户看的接入门户：<http://127.0.0.1:8090/portal>。`GET /healthz` 可用作存活探测。
-
-## Web 后台
-
-登录后包含总览、接入、Active Directory、VPN、监听、访问控制、内网穿透、本地账户和会话日志。
-
-- 总览显示代理监听状态、frpc 状态和当前活跃会话；接入页给出 `adgate://` 链接、下载客户端和门户设置。
-- 监听页可以改认证方式（AD / LDAP 或本地账户）、对外地址（`advertise_host`，留空则用访问后台时的主机名）和两组代理的地址端口。保存后代理监听立即重载；后台自身的监听地址改后要重启进程。
-- 会话日志（后台「会话日志」页）保留最近 5000 条：用户名、客户端 IP、目标、上下行字节和状态。访问控制拒绝记为 `policy_denied`；OpenVPN 还会记录 `active`、`closed` 和 `auth_failed`。
-- 后台会话令牌有效期 12 小时，存在浏览器 `localStorage` 里，因此生产环境务必把 8090 放到带 TLS 的反代后面，或用防火墙限制到运维网段。后台登录接口本身没有限流，不要把它裸露在公网。
-- 后台暂不提供修改管理员密码的入口。忘记时的恢复方法（会清空全部登录令牌）：
+准备一台有 Docker Engine、Compose v2 和 TUN 设备的 Linux 主机。OpenVPN 容器需要 `NET_ADMIN`，部署前请确认主机允许这些权限。已经下载源码包的用户可以直接进入解压目录。
 
 ```bash
-# 停止进程后执行，不需要额外装 sqlite3 命令行工具
-.venv/bin/python -c "import sqlite3; c=sqlite3.connect('data/adgate.db'); c.execute('DELETE FROM admins'); c.execute('DELETE FROM tokens'); c.commit()"
+git clone https://github.com/spike-lin-97/adgate_vpn.git
+cd adgate_vpn
+# 也可使用 git clone https://gitee.com/lin-gouhi/adgate_vpn.git
+
+docker compose version
+test -c /dev/net/tun && echo "TUN OK"
+ss -lntu | grep -E ':(8000|1080|1081|8088|1194)\b' || true
+ip -4 route
+docker network ls
 ```
 
-重启后会按 `ADGATE_ADMIN_USER` / `ADGATE_ADMIN_PASSWORD`，或随机生成一个新的 `admin`，随机时照旧打印并写入 `data/initial_admin_password.txt`。
-
-## Active Directory
-
-两种配法，每次登录都只对用户做一次绑定，避免连续试错把账户锁住：
-
-1. 只填域控和 AD 域名。用户输入 `sAMAccountName` 时，服务端用 `用户名@域名` 绑定。用户如果直接输入 `用户名@域名` 或 `CORP\用户名`，就按原样绑定。
-2. 再填写服务账户 DN、密码和 Base DN。用户只输入 `sAMAccountName` 时，服务端先搜索，再对找到的 DN 绑定一次。
-
-域控地址支持 `ldaps://dc01.corp.example.com:636`、`ldap://dc01:389`、裸主机名，IPv6 写成 `[2001:db8::1]:389`。内部自签证书可以暂时关掉「校验 TLS 证书」，需要明文端口起 TLS 就打开 StartTLS。「测试连通」验证服务账户或匿名可达性，「测试登录」用真实凭据走一遍完整流程，两者的密码都不会保存。用户密码不会写入数据库，本地账户密码用 scrypt 加盐存储。
-
-没有域控时，在「监听」里把认证方式改成「本地账户」，再到「本地账户」页创建联调用户（密码至少 8 位）。正式使用改回 AD / LDAP。
-
-无论哪种模式，同一个来源 IP 5 分钟内失败 8 次会被拒绝 10 分钟，防止在线爆破。
-
-## 访问控制
-
-后台「访问控制」中的两组策略默认都关闭，升级后不会改变现有用户和流量。
-
-用户访问控制同时作用于 AD、本地账户、SOCKS5、HTTP 和 OpenVPN：
-
-- 黑名单：拒绝列表中的用户，其他用户允许。
-- 白名单：只允许列表中的用户。
-- 每行一个用户名，忽略大小写。`alice` 可以匹配 `CORP\\alice` 和 `alice@example.com`。
-- 以 `#` 开头的行视为注释。
-
-目标访问控制支持以下规则，每行一条：
-
-```text
-10.0.0.0/8
-192.0.2.10
-.example.com
-*.internal.example.com
-example.com:443
-```
-
-- SOCKS5 和 HTTP 支持域名、IPv4、IPv6、CIDR 和可选端口。
-- `.example.com` 匹配根域名及子域名；`*.example.com` 只匹配子域名。
-- OpenVPN 在网络层只能执行不带端口的 IPv4/CIDR 规则，域名、IPv6和端口规则不会写入 VPN 防火墙。
-- 启用 VPN 目标白名单时，必须至少填写一个 IPv4/CIDR；否则 VPN 流量会全部被拒绝。
-- 保存访问控制后 SOCKS5/HTTP 和新认证立即生效。VPN 目标规则生成到 `data/openvpn/access.rules`，执行 `sudo systemctl restart adgate` 统一应用。
-
-用户白名单属于认证前置策略。把管理员本人遗漏在白名单之外不会影响 Web 后台登录，但会拒绝该账户连接代理和 VPN。
-
-## OpenVPN
-
-推荐使用 UDP。移动网络经 frp UDP 转发时可能出现乱序，服务端和下载的客户端配置默认使用 `tun-mtu 1400`、`mssfix 1360` 和扩大后的 replay window，以降低分片和突发乱序导致的卡顿或中断。
-
-修改 VPN 协议、端口、地址池或访问控制后，先保存后台设置，再重启统一服务：
+确认端口空闲、Docker 子网 `172.30.250.0/24` 和 VPN 地址池 `10.77.0.0/24` 与现有网络不冲突。端口或 Docker 子网冲突时，复制 [环境示例](.env.example) 为 `.env`，按需修改。调整 Docker 子网时一起修改 `ADGATE_CONTAINER_IP`。VPN 地址池由容器防火墙和服务端共同使用，当前 Compose 版固定为上述网段。
 
 ```bash
-sudo systemctl restart adgate
+mkdir -p bin
+docker compose config --quiet
+docker compose build adgate
+docker compose up -d
+docker compose ps
+curl -fsS http://127.0.0.1:8000/healthz
 ```
 
-协议或对外地址发生变化时，客户端需要重新下载并导入 `adgate.ovpn`。OpenVPN 日志位于 `data/openvpn/openvpn.log`，在线状态位于 `data/openvpn/status.log`。
+健康检查成功后，在服务器本机打开 [管理后台](http://127.0.0.1:8000/)。远程运维可先运行 `ssh -L 8000:127.0.0.1:8000 user@gateway.example.com`，将示例主机和用户名换成自己的。健康接口只检查 Web 服务，VPN 是否运行可在后台的「VPN」页确认。
 
-### 基础分流
+### 首次登录
 
-关闭「全局流量走 VPN」后，在「分流网段」中每行填写一个公司 IPv4 网段。AdGate 只向客户端下发这些路由，其他互联网流量继续使用终端自己的 Wi-Fi、宽带或移动网络。例如：
-
-```text
-192.168.8.0/24
-192.168.9.0/24
-```
-
-对应路线为：
-
-```text
-192.168.8.0/24、192.168.9.0/24 -> OpenVPN -> AdGate -> 公司内网
-其他地址                         -> 终端本地网络直接访问
-```
-
-这不是“本地访问失败后再走 VPN”，而是在发包前按目标 IP 匹配路由。分流设置由服务端在连接时下发，修改后重启 OpenVPN 并让客户端重新连接即可；只修改分流网段时通常不必重新导入 `.ovpn`。
-
-## 客户端
-
-门户或后台的「接入」页可以下载 `adgate-client.py`。典型用法：
+首次使用空数据卷会创建管理员 `admin` 并生成随机口令。请在私密终端读取，保存到密码管理器，确认能登录后删除初始凭据文件。
 
 ```bash
-python3 adgate-client.py --server 10.0.0.8 --port 1080 --username alice
+docker compose exec adgate cat /data/initial_admin_password.txt
+# 确认已保存并成功登录后执行
+docker compose exec adgate unlink /data/initial_admin_password.txt
 ```
 
-也可以粘贴 `adgate://`、`socks5://`、`http://` 链接；链接里即使带了密码也会被丢掉：
+重启会保留原有管理员。通过环境变量 `ADGATE_ADMIN_USER` 和 `ADGATE_ADMIN_PASSWORD` 注入首个账户时，需明确将变量传入容器。已存在管理员时这些变量不会重置密码。
+
+### 验证首个连接
+
+1. 进入「监听」，把认证方式切换为「本地账户」并保存。进入「本地账户」创建测试用户，例如 `alice`。代理与 VPN 使用接入账户，后台管理员单独登录。
+2. 在服务器运行下面的命令，按提示输入测试用户密码。命令会访问外部示例站点，可替换为允许访问的测试地址。
+3. 在「会话日志」确认账户、目标和收发字节。联调结束后，根据需要切回 AD 认证。
 
 ```bash
-python3 adgate-client.py "adgate://10.0.0.8:1080?proto=socks5" --username alice
+curl --proxy socks5://127.0.0.1:1080 --proxy-user alice https://example.com/
+curl --proxy http://127.0.0.1:8088 --proxy-user alice https://example.com/
 ```
 
-默认在 `127.0.0.1:2080` 提供一个本机 SOCKS5，应用程序指向这个地址，不需要再填密码；AD 密码只留在客户端进程里。常用选项：
+默认 Compose 只把端口发布到本机。需要让员工连接时，在 `.env` 中设置 `ADGATE_BIND` 为服务器实际的内网 IPv4，执行 `docker compose up -d`，再到后台填写代理和 VPN 的对外地址。后台仍只映射到本机。更改宿主机端口后请同步更新客户端连接参数，门户和下载的配置可能仍显示容器端口。
 
-- `--listen 127.0.0.1:2080`：本机监听地址。默认只允许回环，监听非本机地址要加 `--allow-lan`。
-- `--listen-mode socks5|http`：本机代理协议，必须和服务端协议一致。
-- `--password` 或环境变量 `ADGATE_PASSWORD`：跳过交互输入，仅联调时使用。
+## 接入与认证
 
-已经支持代理认证的程序可以不跑客户端，直接连服务端。SOCKS5 用户名密码要这样写，`curl` 会在终端提示输入密码：
+### Active Directory
+
+在「Active Directory」中填写域控地址、域名、搜索范围和只读服务账户，保存后先测试目录连接，再用普通用户测试登录。建议使用 LDAPS 或 StartTLS，并让容器信任企业 CA，保留证书校验。
+
+| 字段 | 示例 |
+| --- | --- |
+| 域控地址 | `ldaps://dc.corp.example.com:636` |
+| 域名 | `corp.example.com` |
+| Base DN | `DC=corp,DC=example,DC=com` |
+| 服务账户 DN | `CN=svc-adgate,OU=Services,DC=corp,DC=example,DC=com` |
+
+### OpenVPN
+
+在「VPN」页填写客户端可达的服务器地址，保存并下载 `.ovpn`，再导入 OpenVPN 客户端，用接入账户登录。门户默认关闭，管理员可以直接下载配置。若在「接入」页开放门户，请只允许可信用户访问 `/portal`、`/api/public/info` 和下载路径，文件中含共享的 TLS 控制通道密钥。
+
+| 路由策略 | 客户端行为 |
+| --- | --- |
+| 全部流量走 VPN | IPv4 默认流量进入隧道 |
+| 仅公司内网走 VPN | 只下发指定公司网段，其余沿用本地路由 |
+| 海外走 VPN，国内直连 | 默认进入隧道，国内 IPv4 网段和自定义直连网段走本地网关。先更新 APNIC 网段列表 |
+
+「来源条件路由」可单独启用或暂停。对指定目标网段，来源命中本地列表时走本地网关，其他来源走 VPN。判断依据是 OpenVPN 看到的对端 IP，经过 NAT 或中转时可能是中转地址。国内网段聚合可能扩大直连范围。可在「路由生效检查」预览，再核对客户端实际路由表。需要限制访问时，请同时配置访问控制和防火墙。
+
+VPN 智能 DNS 按域名把请求分配给内部或公共 DNS。需要解析内部域名时请同时填写内部 DNS 和域名后缀，避免内部查询进入公共解析器。VPN 配置变更可能重启 OpenVPN，在线用户需要重连。
+
+### SOCKS5H 与本地客户端
+
+在「监听」启用 SOCKS5H。单网卡部署可以在「SOCKS5H DNS 手动覆盖」填写可达的 DNS，每行一个 IPv4。留空时请先配置下一节的出口服务和 DNS 同步。自动模式没有取得网卡上游时，域名请求会失败。
 
 ```bash
-curl -x socks5h://10.0.0.8:1080 --proxy-user alice https://example.com
+curl --proxy socks5h://127.0.0.1:1081 --proxy-user alice https://example.com/
 ```
 
-注意不要把用户名塞进 `--socks5-hostname alice@10.0.0.8:1080` 这种写法，`curl` 不会因此提示密码，会直接以匿名认证失败。HTTP 代理走 `Proxy-Authorization: Basic`，同样是 AD 账户和密码，`-U` 只给用户名时也会提示输入密码：
+应用需要使用 `socks5h://` 或开启远端 DNS，直接提交 IP 时不会触发域名查询。独立入口当前通过 UDP 查询 IPv4 A 记录。SOCKS 支持 TCP CONNECT，不支持 UDP ASSOCIATE 或 BIND。
+
+应用无法填写代理密码时，可运行 [Python 客户端](client/adgate_client.py)，按提示输入账户密码，再把应用的代理设为 `127.0.0.1:2080`。本地监听无需再次认证，请保持回环绑定。
 
 ```bash
-curl -x http://10.0.0.8:8088 -U alice https://example.com
+python3 client/adgate_client.py --server gateway.example.com --port 1080 --username alice
 ```
 
-账户和密码都写进命令就不会提示，但会留在 shell 历史里，建议只在联调时这样用：
+## 可选功能
+
+### 多网卡出口和网卡 DNS
+
+默认使用系统路由。需要在「出口网卡」页选择出口时，先检查宿主机路由表和规则。出口服务使用宿主网络、策略表及优先级 `30137`、标记位 `0x4000000` 和 iptables。请在专用主机上操作，遇到已有同名策略时先排查冲突。若需保留一个内网的系统路由，在首次选择出口前设置 `ADGATE_LAN`，例如 `10.80.9.0/24`。
 
 ```bash
-curl -x socks5h://alice:密码@10.0.0.8:1080 https://example.com
+ip -4 rule show
+ip -4 route show table all | grep 'table 30137' || true
+mkdir -p runtime
+docker compose --profile egress up -d
 ```
 
-## frpc 穿透
-
-在有公网地址的机器上运行官方 [frps](https://github.com/fatedier/frp)，示例配置见 `deploy/frps.toml.example`（记得把 `allowPorts` 配成要暴露的远程端口）。
-
-在 AdGate 这台机器上安装 frpc（脚本从 GitHub 下载官方发行包，校验 SHA256 后装到 `bin/frpc`，可用 `FRP_VERSION` 指定版本，默认 0.72.0）：
+自动 DNS 需要宿主机上的 NetworkManager、`nmcli` 和 Python 3。用普通账户在项目根目录执行下方命令并保持运行。脚本每 30 秒向 `runtime/dns.json` 原子写入各网卡的 IPv4 DNS 列表。超过 90 秒未更新即失效。容器只读挂载该目录，无需访问宿主机 D-Bus。
 
 ```bash
-sh scripts/install_frpc.sh
+python3 scripts/export_dns.py --watch
 ```
 
-后台「内网穿透」填写：
+长期运行可参考 [systemd 示例](deploy/adgate-dns.service)，按实际安装路径、服务账户调整，并确保该账户可写 `runtime/`。后台选择出口并保存后，出口服务会在启动时恢复选择。切换前请安排维护窗口。更改保留网段或停用出口服务前，先在后台选回「跟随系统默认路由」并保存，确认策略已撤销，再停止服务。
 
-- frpc 程序：默认在 PATH 里找 `frpc`，也可填 `/opt/adgate/bin/frpc` 这样的绝对路径
-- frps 地址和端口（默认 7000）
-- 与 frps 相同的令牌
-- 公网访问地址，也就是用户实际连接的主机名，留空则用 frps 地址
-- 要暴露的远程端口（默认 SOCKS `16080`、HTTP `18088`、后台 `18090`）
+### FRP 内网穿透
 
-默认穿透 SOCKS 和 HTTP，不穿透后台。保存后服务端写出 600 权限的 `data/frpc.toml` 并启动 `frpc`，后台能看到 frpc 的 PID、最近日志和退出错误。保存「内网穿透」立即重写配置并重载；改动代理或后台端口时，若已启用穿透也会一并重载。frpc 连不上只在状态里报错，不影响本地代理。外网用户连接的是 `公网地址:远程端口`，认证方式仍然是 AD 账户密码。
+默认关闭。按需运行 `sh scripts/install_frpc.sh` 下载并校验独立的 frpc，或自行放置可信二进制到 `bin/frpc`。在后台填写容器路径 `/opt/adgate/bin/frpc`、frps 地址和随机令牌，按需勾选服务。公网端可参考 [frps 配置模板](deploy/frps.toml.example)，启动前设置非空的 `ADGATE_FRP_TOKEN`，两端使用同一个令牌。仅开放实际需要的远程端口。
 
-frp 0.50 之后默认开启 TLS。后台的 TLS 开关对应 `transport.tls.enable`，需要和 frps 一致。
+| 服务 | 默认远程端口 |
+| --- | --- |
+| SOCKS5 / SOCKS5H | TCP 16080 / 16081 |
+| HTTP | TCP 18088 |
+| OpenVPN | UDP 1194 |
 
-## 目录结构
+FRP 的隧道 TLS 只覆盖 frpc 与 frps 之间的链路。代理账户密码在客户端到代理入口这一段仍需要安全信道保护。请避免在公网直接暴露管理后台或明文认证代理。
 
-```text
-adgate/
-  app.py        应用装配、启动与关闭
-  store.py      SQLite：设置、后台账户、令牌、本地账户、连接日志
-  auth.py       AD/LDAP 与本地账户认证、失败限制
-  sessions.py   活跃会话统计与日志落库
-  endpoints.py  对外接入信息、adgate:// 链接和客户端命令
-  frp.py        生成 frpc.toml、启停 frpc 进程
-  proxy/        SOCKS5、HTTP 代理监听与双向转发
-  web/          FastAPI 路由与后台、门户静态页面
-client/adgate_client.py   用户侧客户端，仅标准库
-deploy/                   systemd 单元与 frps 示例配置
-scripts/install_frpc.sh   下载并安装官方 frpc
-scripts/install_service.sh 安装统一 systemd 服务
-scripts/package_release.sh 生成不含运行数据的开源发布包
-tests/                    pytest 自动化测试
-```
+## 运维和排查
 
-## API 速览
+- **后台健康但 VPN 离线**　检查 `docker compose logs --tail 60 vpn`、TUN 设备和数据卷权限。在容器内查看 `/data/openvpn/openvpn.log`，分享前先删除用户和地址信息。
+- **修改访问规则后未生效**　代理规则对新连接生效。VPN 目标规则只支持 IPv4 和 CIDR，更改后执行 `docker compose restart vpn` 重新加载防火墙，现有会话会中断。
+- **数据与升级**　SQLite、VPN 密钥和运行配置保存在 `data` 命名卷。升级前停服并加密备份数据及出口配置。旧版若使用宿主机目录，先确认项目名、卷、协议和地址池，再迁移。新建空卷会重新生成管理员和 VPN 证书。停服可用 `docker compose down`，避免使用会移除卷的 `-v`。
+- **统计口径**　会话日志显示用户、来源、目标与传输量。近 7 天统计按北京时间汇总，SOCKS5H 与 SOCKS5 流量合并记录。
 
-除 `/healthz`、`/portal`、`/api/public/info`、`/download/adgate-client.py` 外，其余接口都需要 `Authorization: Bearer <令牌>`（先 `POST /api/login`）。
+## 开发与打包
 
-```text
-POST   /api/login                     登录换取令牌
-POST   /api/logout                    注销当前令牌
-GET    /api/me                        当前后台用户
-GET    /api/overview                  总览：监听、frpc、接入点、活跃会话
-GET    /api/settings                  全部设置（敏感字段已脱敏）
-PUT    /api/settings/{proxy|web|ad|vpn|access|frp|portal}  保存设置
-POST   /api/ad/probe                  测试域控连通
-POST   /api/ad/test                   用真实账户测试登录
-GET    /api/local-users               本地账户列表
-POST   /api/local-users               创建/更新本地账户
-DELETE /api/local-users/{username}    删除本地账户
-GET    /api/sessions                  活跃会话
-GET    /api/logs                      最近连接日志
-GET    /api/public/info               门户公开信息（关闭门户时 404）
-GET    /download/adgate-client.py     下载客户端（受门户开关控制）
-```
-
-保存设置时服务端会校验：端口范围、监听地址冲突、启用穿透必填 frps 地址和令牌、用户过滤器必须含 `{username}` 等，不合法返回 400 和中文提示。
-
-## 测试
+Linux 开发环境需要 Python 3.11 或更高版本、venv、OpenSSL、OpenVPN 和 Make。测试使用临时数据库和临时证书。源码直接启动时没有 Compose 的回环端口限制，请在隔离环境运行。
 
 ```bash
-.venv/bin/pip install -r requirements-dev.txt
-.venv/bin/pytest -q
+make venv PYTHON=python3.11
+make test
+# 在干净的 Git 工作区执行
+make release
+(cd dist && sha256sum -c SHA256SUMS)
 ```
 
-覆盖 SOCKS5/HTTP 认证与转发、用户及目标访问控制、OpenVPN 配置与会话日志、客户端链路、链接密码剔除、LDAP 目标解析与身份拼装、frpc 配置渲染与令牌脱敏、设置校验、Web 登录与门户开关。
-
-## systemd 部署
-
-先安装 Python 依赖、OpenVPN 和 frpc，再安装统一服务：
-
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-sh scripts/install_frpc.sh
-sudo sh scripts/install_service.sh
-```
-
-安装器会根据项目当前绝对路径、执行 sudo 的用户和后台中的 VPN 网段生成两个 systemd 单元。`adgate.service` 是唯一日常入口，OpenVPN 子服务通过 `Requires` 和 `PartOf` 跟随它启停。常用命令：
-
-```bash
-sudo systemctl start adgate
-sudo systemctl stop adgate
-sudo systemctl restart adgate
-sudo systemctl status adgate
-sudo journalctl -u adgate -u adgate-openvpn -f
-```
-
-旧的 `scripts/install_openvpn_service.sh` 保留为兼容入口，内部会调用统一安装器。
-
-## GitHub 开源发布
-
-不要直接把正在运行的项目目录整体上传。`data/` 中可能包含 AD 服务账户密码、frps 令牌、管理员口令哈希、本地账户、连接日志、OpenVPN CA 私钥和服务器私钥；`bin/` 中是下载的二进制文件。这些目录已写入 `.gitignore`。
-
-生成去敏发布目录和压缩包：
-
-```bash
-sh scripts/package_release.sh
-```
-
-输出位于：
-
-```text
-dist/adgate-open-source/
-dist/adgate-open-source.tar.gz
-```
-
-发布脚本仅复制源码、测试、文档和配置模板，并排除 `data/`、`bin/`、`.venv/`、缓存和日志。上传前仍应检查压缩包内容，并确认 Git 历史中从未提交过真实密码、令牌、数据库或私钥。项目采用 MIT License。
-
-## 其他部署方式
-
-- Docker：`docker-compose.yml` 映射 8090/1080/8088；镜像不含 frpc，需要把 `bin/frpc` 挂到 `/usr/local/bin/frpc`。
-- 备份迁移至少需要 `adgate.db`。如需保留既有 VPN 客户端信任关系，还必须备份 `data/openvpn/`；丢失 CA 私钥后需要重新签发并让客户端重新导入配置。
-- 后台建议置于 Nginx/Caddy 等反代之后并启用 TLS；服务端会读 `X-Forwarded-Host` 生成接入链接。修改后台监听地址后需重启进程，代理端口和 frpc 保存后立即重载。
-
-## 部署注意
-
-- 默认关闭访问控制时，持有有效账户的人可以访问这台服务器能够访问的目标。生产环境建议启用用户白名单或用户黑名单，并按业务需要配置目标规则。
-- 后台默认绑定 `0.0.0.0:8090`。如果只给运维本机用，先在「监听」里把后台地址改成 `127.0.0.1` 再重启。
-- 后台密码、AD 密码、frps 令牌是三件不同的凭据，分别保管。
-- 进程重启会丢掉活跃会话计数，但历史连接日志仍在 SQLite 里。
-#
+打包脚本只读取当前 Git 提交，检查文件路径和常见敏感内容，生成 TAR.GZ、ZIP 和 SHA-256 清单。提交前仍需人工检查差异。项目使用 [MIT 许可证](LICENSE)。OpenVPN、FRP 等第三方组件遵循各自的许可证，源码包不含它们的二进制文件。

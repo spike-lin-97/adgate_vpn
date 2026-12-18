@@ -39,6 +39,16 @@ def test_frp_toml_escapes_token_and_mask():
     assert 'a\\"b' not in masked
 
 
+def test_frp_can_expose_the_dedicated_socks5h_listener():
+    settings = copy.deepcopy(DEFAULTS)
+    settings["frp"].update(server_addr="203.0.113.10", token="secret", expose_socks5h=True)
+    settings["proxy"]["socks5h_enabled"] = True
+    text = render_toml(settings)
+    assert 'name = "adgate-socks5h"' in text
+    assert "localPort = 1081" in text
+    assert "remotePort = 16081" in text
+
+
 def test_empty_secret_is_kept_and_duplicate_port_rejected():
     current = dict(DEFAULTS["frp"])
     current["token"] = "keep-me"
@@ -49,6 +59,11 @@ def test_empty_secret_is_kept_and_duplicate_port_rejected():
         clean_frp({"enabled": True, "server_addr": "203.0.113.10"}, dict(DEFAULTS["frp"]))
     with pytest.raises(SettingsError):
         clean_proxy({"http_port": 1080}, dict(DEFAULTS["proxy"]))
+    auto_dns = clean_proxy(
+        {"socks5h_enabled": True, "socks5h_dns_upstreams": ""},
+        dict(DEFAULTS["proxy"]),
+    )
+    assert auto_dns["socks5h_dns_upstreams"] == ""
 
 
 def test_settings_round_trip_masks_secrets(tmp_path):
@@ -60,6 +75,12 @@ def test_settings_round_trip_masks_secrets(tmp_path):
     assert masked["frp"]["token"] == ""
     assert masked["frp"]["token_set"] is True
     assert store.section("frp")["token"] == "frps-token"
+    vpn = store.section("vpn")
+    vpn["domestic_routes"] = "1.0.1.0/24\n1.0.2.0/23"
+    store.save_section("vpn", vpn)
+    masked = mask_settings(store.all_settings())
+    assert masked["vpn"]["domestic_routes"] == ""
+    assert masked["vpn"]["domestic_routes_count"] == 2
 
 
 def test_ldap_open_accepts_none_return_from_ldap3():
@@ -81,13 +102,15 @@ def test_ldap_open_accepts_none_return_from_ldap3():
 
 def test_vpn_settings_and_client_profile(tmp_path):
     with pytest.raises(SettingsError):
-        clean_vpn({"network": "10.44.0.1/24"}, dict(DEFAULTS["vpn"]))
+        clean_vpn({"network": "10.77.0.1/24"}, dict(DEFAULTS["vpn"]))
     store = Store(tmp_path / "adgate.db")
     manager = VpnManager(store, tmp_path)
     manager.apply()
     profile = manager.client_profile("vpn.example.com")
     assert "remote vpn.example.com 1194" in profile
     assert "auth-user-pass" in profile
+    assert "auth-nocache" not in profile
+    assert "setenv CLIENT_CERT 0" in profile
     assert "<ca>" in profile
     assert "<tls-crypt>" in profile
     config = manager.config_path.read_text()
@@ -96,17 +119,45 @@ def test_vpn_settings_and_client_profile(tmp_path):
     assert "tun-mtu 1400" in config
     assert "replay-window 2048 30" in profile
     split = clean_vpn(
-        {"full_tunnel": False, "routes": "192.168.8.0/24\n192.168.9.0/24"},
+        {"full_tunnel": False, "routes": "10.80.8.0/24\n10.80.9.0/24"},
         dict(DEFAULTS["vpn"]),
     )
     store.save_section("vpn", split)
     manager.apply()
     config = manager.config_path.read_text()
     assert "redirect-gateway" not in config
-    assert 'push "route 192.168.8.0 255.255.255.0"' in config
-    assert 'push "route 192.168.9.0 255.255.255.0"' in config
+    assert 'push "route 10.80.8.0 255.255.255.0"' in config
+    assert 'push "route 10.80.9.0 255.255.255.0"' in config
+    overseas = clean_vpn(
+        {
+            "routing_mode": "overseas",
+            "domestic_routes": "1.0.1.0/24",
+            "local_bypass_routes": "8.8.8.8/32\n203.0.113.0/24",
+            "domestic_route_prefix": 16,
+        },
+        dict(DEFAULTS["vpn"]),
+    )
+    store.save_section("vpn", overseas)
+    manager.apply()
+    config = manager.config_path.read_text()
+    assert "redirect-gateway def1" in config
+    assert 'push "route 1.0.0.0 255.255.0.0 net_gateway"' in config
+    assert 'push "route 8.8.8.8 255.255.255.255 net_gateway"' in config
+    assert 'push "route 203.0.113.0 255.255.255.0 net_gateway"' in config
+    overseas["dns"] = "10.80.9.9"
+    store.save_section("vpn", overseas)
+    manager.apply()
+    config = manager.config_path.read_text()
+    assert 'push "dhcp-option DNS 10.77.0.1"' in config
+    assert 'push "route 10.80.9.9 255.255.255.255"' not in config
     with pytest.raises(SettingsError):
-        clean_vpn({"routes": "192.168.8.1/24"}, dict(DEFAULTS["vpn"]))
+        clean_vpn({"domestic_route_prefix": 8}, dict(DEFAULTS["vpn"]))
+    with pytest.raises(SettingsError):
+        clean_vpn({"routes": "10.80.8.1/24"}, dict(DEFAULTS["vpn"]))
+    with pytest.raises(SettingsError):
+        clean_vpn({"local_bypass_routes": "8.8.8.8/33"}, dict(DEFAULTS["vpn"]))
+    with pytest.raises(SettingsError):
+        clean_vpn({"local_bypass_routes": "2001:db8::/32"}, dict(DEFAULTS["vpn"]))
 
 
 def test_access_policy_defaults_and_rules(tmp_path):
@@ -140,7 +191,7 @@ def test_external_session_log_lifecycle(tmp_path):
         "username": "alice",
         "proto": "openvpn",
         "client": "203.0.113.8",
-        "target": "10.44.0.2",
+        "target": "10.77.0.2",
         "started_at": 100,
     }
     store.start_external_log(row)
